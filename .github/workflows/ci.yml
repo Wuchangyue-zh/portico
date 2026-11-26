@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# 迁移期间两套实现并存：poc/（Python 参考实现）在删除前一直跑测试，
+# TypeScript 侧跑 typecheck、lint、test、smoke。
+jobs:
+  python:
+    name: Python PoC (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: poc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 版本固定到本地跑出 97/97 时的实际组合（pip show 读数）。
+      # mcp 没有写进 poc/pyproject.toml，这里显式安装（poc/ 已冻结，不改它）。
+      - name: Install dependencies
+        run: >-
+          python -m pip install
+          mcp==1.28.1
+          jsonschema==4.26.0
+          pytest==9.0.1
+
+      - name: Run pytest
+        run: python -m pytest
+
+  typescript:
+    name: TypeScript (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24.18.0 是 package.json engines 的下限，26 是 .nvmrc 指定的 Active LTS。
+        node: ["24.18.0", "26.13.1"]
+    steps:
+      - uses: actions/checkout@v4
+
+      # 不写 version：pnpm/action-setup 会读 package.json 的 packageManager 字段
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm -r typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Test
+        run: pnpm test
+
+      # 证明「源码由 Node 直接运行、不加构建步骤」这条约定仍然成立
+      - name: Smoke (node runs .ts directly)
+        run: pnpm smoke:node

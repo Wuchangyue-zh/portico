@@ -26,6 +26,8 @@ dist/
 build/
 target/
 *.log
+coverage/
+*.tsbuildinfo
 
 # ---- 本地数据与临时产物 ----
 data/

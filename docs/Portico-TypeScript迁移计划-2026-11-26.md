@@ -134,10 +134,14 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 日期 | 事项 | 结论 |
 |---|---|---|
 | 2026-11-26 | 第 0 步：Python 基线 | ✅ 本地 `python -m pytest` 97/97 通过，逐文件项数与 §7 一致；poc/ 未做任何修复 |
-| 2026-11-26 | 第 1 步：多包仓库骨架 | ✅ 已搭建（pnpm 10.28.0、Node 24.18.0、strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes、类型感知 ESLint、Vitest projects、CI 同跑 pytest 与 TS）；评审进行中 |
+| 2026-11-26 | 第 1 步：多包仓库骨架 | ✅ 已搭建（pnpm 10.28.0、strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes、类型感知 ESLint、Vitest projects、CI 同跑 pytest 与 TS）。评审结论：**有条件通过**，3 个阻断项（提交并打 tag、导入约定、Node 版本）在第 2 步开工前修正 |
 | 2026-11-26 | TypeScript 版本 | 采用 **5.9.3**，不用 7.x：typescript-eslint 8.74.0 的 peer 要求 `<6.1.0`。待 typescript-eslint 支持 TS 7 后再升级（用户已确认） |
 | 2026-11-26 | 新增依赖 zod、vite | 接受：分别是 `@modelcontextprotocol/sdk` 的必需 peer 和 Vitest 5 的 peer（用户已确认） |
-| 2026-11-26 | 构建与发布形态 | **第 2 步前定型**（用户授权决定）：包编译为 JS 输出到 `dist/`；模块解析改为 `NodeNext`，相对导入写 `.js` 后缀；`exports` 默认指向 `dist`，另设 `source` 条件指向 `src/`，供 Vitest 与 tsc 在开发时直接读源码。理由：Runtime 必须能用 `node` 直接启动（V1.2"单机一条命令启动"）；导入写法影响每一个文件，等移植完再改等于返工。未采用 Node 原生运行 .ts：它不处理 `node_modules` 内的包，npm 分发仍需 JS |
+| 2026-11-26 | 代码组织与运行方式（**修订**） | **源码由 Node 直接运行，暂不加构建步骤**：`module`/`moduleResolution` 为 `nodenext`；`erasableSyntaxOnly`（不用 enum、参数属性、带运行时代码的 namespace，错误码用 `as const`）；相对导入带 `.ts` 扩展名，开启 `rewriteRelativeImportExtensions`，将来产出 dist 时由 tsc 自动改写为 `.js`；`exports` 指向 `src/*.ts`。CI 冒烟测试 `pnpm smoke:node` 保证 Runtime 能用 `node` 直接运行（含跨包导入）。**分发形态（dist、npm、Docker）到第 6 步或 M4 再定**；发布到 npm 前必须加构建，因为 Node 不对 `node_modules` 内的 .ts 做类型擦除。此条取代同日稍早"编译到 dist + `.js` 后缀"的决定：评审指出 Node 原生类型擦除已能满足"一条命令启动"，而带 `.ts` 的写法日后加构建时可以被自动改写，迁移成本更低 |
+| 2026-11-26 | Node 版本 | 推荐开发版本为 **Node 26 Active LTS**（`.nvmrc` 写完整版本号）；`engines >=24.18.0`，`@types/node ^24`（按最低支持版本写类型）；CI 在 24 和 26 上都跑。依据：Node 24 已于 2026-10-20 进入 Maintenance LTS，Node 26 已于 2026-10-28 成为 Active LTS |
+| 2026-11-26 | CI 安全基线 | 显式声明 `permissions: contents: read`；不用 `pull_request_target`；python job 依赖固定版本。M4 前将 actions 固定到 commit SHA，并补齐第三方依赖许可证清单 |
+| 2026-11-26 | errors 的位置 | 放在 `@portico/contract`（contract 依赖它，且是最底层的包），`@portico/runtime` 重新导出。偏离 §5 原定的 `runtime/src/errors.ts` |
+| 2026-11-26 | 前端隔离 | `tsconfig.base` 只面向 Node；以后 console 包自己覆盖 DOM 与构建配置，只能依赖 `@portico/contract`，不得引入 runtime（避免把 `node:crypto` 打进浏览器包） |
 | 2026-11-26 | 包是否 private | 迁移期间保持 `private: true`，防止误发布；是否发布到 npm 在 M4 决定 |
 | 2026-11-26 | mock-legacy 包名 | `@portico/mock-legacy` |
-| 2026-11-26 | poc/pyproject.toml 缺少 `mcp` 依赖 | 已知问题，poc/ 冻结不改；CI 中显式 `pip install jsonschema pytest mcp` |
+| 2026-11-26 | poc/pyproject.toml 缺少 `mcp` 依赖 | 已知缺陷（见 §6 D-05），poc/ 冻结不改；CI 中显式安装并固定版本 |
