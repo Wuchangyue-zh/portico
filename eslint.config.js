@@ -39,6 +39,15 @@ export default tseslint.config(
       },
       globals: { ...globals.node },
     },
+    rules: {
+      // 契约的字段名是 snake_case 线格式（capability_id、code_mode……），
+      // 与 Python 版的 dict 访问一一对应，评审时要能左右对照。
+      // 对索引签名类型放宽为允许中括号访问，不强制改写点号。
+      "@typescript-eslint/dot-notation": [
+        "error",
+        { allowIndexSignaturePropertyAccess: true },
+      ],
+    },
   },
   {
     // 没有 tsconfig 覆盖的 JS 配置与 TS 配置文件：不做类型感知检查
