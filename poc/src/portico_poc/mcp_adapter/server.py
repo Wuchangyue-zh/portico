@@ -163,7 +163,11 @@ def build_mcp(app: PorticoMcpApp) -> FastMCP:
 
     @mcp.tool(
         name="erp_order_search",
-        description="按时间区间与区域查询销售订单明细。金额为含税人民币口径。",
+        description=(
+            "按时间区间与区域查询销售订单明细。金额为含税人民币口径。"
+            "结果超过 page_size 时返回 next_cursor：把它原样作为 cursor 传入可取下一页，"
+            "翻页期间其余参数必须保持不变；next_cursor 为 null 表示已取完。"
+        ),
     )
     def erp_order_search(
         ctx: Context,
@@ -172,6 +176,7 @@ def build_mcp(app: PorticoMcpApp) -> FastMCP:
         region: str | None = None,
         status: str | None = None,
         page_size: int = 30,
+        cursor: str | None = None,
     ) -> str:
         params: dict[str, Any] = {
             "start_date": start_date,
@@ -182,6 +187,8 @@ def build_mcp(app: PorticoMcpApp) -> FastMCP:
             params["region"] = region
         if status is not None:
             params["status"] = status
+        if cursor is not None:
+            params["cursor"] = cursor
         return _run(app, ctx, "erp.order.search", params)
 
     @mcp.tool(

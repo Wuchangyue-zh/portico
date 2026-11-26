@@ -1,10 +1,10 @@
 {
   "capability_id": "erp.order.search",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "system_id": "erp",
   "business_domain": "sales.order",
   "display_name": "查询订单明细",
-  "description": "按时间区间与区域查询销售订单明细。返回每笔订单的客户、区域、金额、状态与下单时间。金额为含税口径，人民币。仅用于问数与报表；本能力不修改任何订单状态。当用户询问的是汇总数字而非明细时，优先使用 erp.order.summary 以避免拉取过多行。",
+  "description": "按时间区间与区域查询销售订单明细。返回每笔订单的客户、区域、金额、状态与下单时间。金额为含税口径，人民币。仅用于问数与报表；本能力不修改任何订单状态。结果超过 page_size 时返回 next_cursor，原样作为 cursor 传入即可取下一页；翻页期间其余查询条件必须保持不变。当用户询问的是汇总数字而非明细时，优先使用 erp.order.summary 以避免拉取过多行。",
 
   "input_schema": {
     "type": "object",
@@ -34,7 +34,13 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 100,
-        "description": "单页返回条数，默认 30。"
+        "description": "单页返回条数，默认 30。翻页期间可以改变。"
+      },
+      "cursor": {
+        "type": "string",
+        "maxLength": 512,
+        "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
+        "description": "翻页游标，取自上一页返回的 next_cursor，不透明、不可自行构造。只对同一调用人、同一数据范围、同一组查询条件有效；条件变化或游标被篡改时返回 VALIDATION_ERROR，应去掉 cursor 从第一页重新查询。不传表示第一页。"
       }
     }
   },
@@ -44,11 +50,27 @@
     "properties": {
       "rows": {
         "type": "array",
-        "description": "订单明细行，已按调用主体数据范围过滤。"
+        "description": "订单明细行，已按调用主体数据范围过滤。按 order_date、order_id 升序。",
+        "items": {
+          "type": "object",
+          "properties": {
+            "order_id": { "type": "string", "description": "订单号，例如 ORD-1001。" },
+            "order_date": { "type": "string", "format": "date", "description": "下单日期 YYYY-MM-DD，Asia/Shanghai 自然日。" },
+            "region": { "type": "string", "description": "销售区域代码，例如 south-china。" },
+            "customer_id": { "type": "string", "description": "客户唯一 ID。" },
+            "amount_cny": { "type": "number", "description": "订单金额，含税人民币，单位元，保留两位小数。" },
+            "status": { "type": "string", "enum": ["created", "paid", "shipped", "cancelled"], "description": "订单状态。" },
+            "owner": { "type": "string", "description": "订单负责人的员工 ID。" }
+          }
+        }
       },
       "total": {
         "type": "integer",
         "description": "当前范围内的总条数（非本页条数）。"
+      },
+      "next_cursor": {
+        "type": ["string", "null"],
+        "description": "下一页游标。为 null 表示已是最后一页。"
       },
       "amount_scope": {
         "type": "string",
@@ -96,6 +118,12 @@
     "max_rows_per_call": 100
   },
 
+  "code_mode": {
+    "exposed": true,
+    "max_calls_per_execution": 10,
+    "result_visibility": "sandbox_only"
+  },
+
   "examples": [
     {
       "name": "华南区销售查询本人区域订单",
@@ -109,6 +137,15 @@
     {
       "name": "反例：时间跨度过大",
       "input": { "start_date": "2025-01-01", "end_date": "2026-11-22" },
+      "expected_error": "VALIDATION_ERROR"
+    },
+    {
+      "name": "翻页：小页长逐页取完本人区域订单",
+      "input": { "start_date": "2026-11-01", "end_date": "2026-11-22", "page_size": 10 }
+    },
+    {
+      "name": "反例：伪造或篡改的游标",
+      "input": { "start_date": "2026-11-01", "end_date": "2026-11-22", "cursor": "eyJrIjpbXX0.forged" },
       "expected_error": "VALIDATION_ERROR"
     }
   ],

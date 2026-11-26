@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from portico_poc.errors import Forbidden
+from portico_poc.errors import Forbidden, ValidationError
 from portico_poc.mcp_adapter.server import PorticoMcpApp, build_mcp
 
 SECRET = "e2e-secret"
@@ -52,6 +52,29 @@ def test_cross_region_request_denied(app: PorticoMcpApp):
             "erp.order.search",
             {"start_date": "2026-11-01", "end_date": "2026-11-22", "region": "north-china"},
         )
+
+
+def test_paging_through_mcp_app(app: PorticoMcpApp):
+    """经 MCP 层翻页：游标在 MCP 调用之间往返后依然有效，且换组后不能沿用。"""
+    south = app.actor_from_headers(hdr("U-1001", "portico-sales-south"))
+    base = {"start_date": "2026-11-01", "end_date": "2026-11-22", "page_size": 8}
+
+    first = app.call(south, "erp.order.search", base)
+    assert first["next_cursor"] is not None
+    second = app.call(south, "erp.order.search", {**base, "cursor": first["next_cursor"]})
+
+    assert {r["order_id"] for r in first["rows"]}.isdisjoint({r["order_id"] for r in second["rows"]})
+    assert {r["region"] for r in second["rows"]} == {"south-china"}
+
+    north = app.actor_from_headers(hdr("U-1002", "portico-sales-north"))
+    with pytest.raises(ValidationError):
+        app.call(north, "erp.order.search", {**base, "cursor": first["next_cursor"]})
+
+
+def test_mcp_tool_accepts_cursor(app: PorticoMcpApp):
+    mcp = build_mcp(app)
+    tool = mcp._tool_manager._tools["erp_order_search"]  # noqa: SLF001
+    assert "cursor" in tool.parameters["properties"]
 
 
 def test_readonly_group_cannot_write(app: PorticoMcpApp):

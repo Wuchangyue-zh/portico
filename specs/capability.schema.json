@@ -73,8 +73,8 @@
     },
 
     "output_schema": {
-      "$ref": "#/$defs/jsonSchema",
-      "description": "出参 JSON Schema。金额类字段必须在 description 中声明币种与税前/税后口径。"
+      "$ref": "#/$defs/outputJsonSchema",
+      "description": "出参 JSON Schema。金额类字段必须在 description 中声明币种与税前/税后口径。比入参更严格：每个字段必须声明 type 与 description，数组必须用 items 声明元素结构——Code Mode 下模型据此生成处理返回值的代码，结构不全只能靠猜。"
     },
 
     "permission": {
@@ -305,6 +305,30 @@
         "sunset_date": { "type": "string", "format": "date" },
         "migration_note": { "type": "string" }
       }
+    },
+
+    "code_mode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exposed"],
+      "description": "是否允许在 Code Mode（模型生成代码、在隔离沙箱内编排调用）中使用本能力。缺省等同 exposed=false：未声明的能力只能被直接调用。沙箱内的每次调用仍是一次完整的网关调用，双层授权不因 Code Mode 改变；本块约束的是'一段脚本'这一新的执行单元。",
+      "properties": {
+        "exposed": {
+          "type": "boolean",
+          "description": "true 表示可在 Code Mode 沙箱中以类型化函数的形式出现。high_impact 能力不得为 true。"
+        },
+        "max_calls_per_execution": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "单次脚本执行内对本能力的调用次数上限，由执行运行时强制。有副作用的能力暴露时必填，防止一段循环把单次合法的写入放大成批量操作；超限按高风险异常升级，而不是逐条审批。"
+        },
+        "result_visibility": {
+          "type": "string",
+          "enum": ["sandbox_only", "model_visible"],
+          "description": "sandbox_only：原始返回只在沙箱内处理，交给模型的只能是脚本产出的汇总或经字段白名单裁剪的内容；model_visible：允许原样交给模型。restricted 数据必须为 sandbox_only。exposed 为 true 时必填。"
+        }
+      }
     }
   },
 
@@ -351,6 +375,26 @@
       "description": "deprecated 必须给出替代能力与下线日期",
       "if": { "properties": { "status": { "const": "deprecated" } }, "required": ["status"] },
       "then": { "required": ["deprecation"] }
+    },
+    {
+      "description": "暴露给 Code Mode 时必须声明结果可见性",
+      "if": { "properties": { "code_mode": { "properties": { "exposed": { "const": true } }, "required": ["exposed"] } }, "required": ["code_mode"] },
+      "then": { "properties": { "code_mode": { "required": ["result_visibility"] } } }
+    },
+    {
+      "description": "高影响能力不得暴露给 Code Mode，只能直接调用并按策略升级",
+      "if": { "properties": { "risk_level": { "const": "high_impact" } }, "required": ["risk_level"] },
+      "then": { "properties": { "code_mode": { "properties": { "exposed": { "const": false } } } } }
+    },
+    {
+      "description": "有副作用的能力暴露给 Code Mode 时必须限制单次执行的调用次数",
+      "if": { "properties": { "side_effect": { "enum": ["idempotent_write", "non_idempotent_write"] }, "code_mode": { "properties": { "exposed": { "const": true } }, "required": ["exposed"] } }, "required": ["side_effect", "code_mode"] },
+      "then": { "properties": { "code_mode": { "required": ["max_calls_per_execution"] } } }
+    },
+    {
+      "description": "restricted 数据在 Code Mode 下不得原样回传模型",
+      "if": { "properties": { "data_classification": { "const": "restricted" } }, "required": ["data_classification"] },
+      "then": { "properties": { "code_mode": { "properties": { "result_visibility": { "const": "sandbox_only" } } } } }
     }
   ],
 
@@ -365,6 +409,37 @@
         "required": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "additionalProperties": { "type": "boolean" }
       }
+    },
+
+    "outputJsonSchema": {
+      "description": "出参 Schema：在 jsonSchema 基础上要求顶层每个字段都可被代码直接消费。",
+      "allOf": [
+        { "$ref": "#/$defs/jsonSchema" },
+        { "properties": { "properties": { "additionalProperties": { "$ref": "#/$defs/describedField" } } } }
+      ]
+    },
+
+    "describedField": {
+      "type": "object",
+      "required": ["type", "description"],
+      "description": "带语义说明的字段。数组字段必须声明 items。",
+      "properties": {
+        "description": { "type": "string", "minLength": 1 },
+        "items": { "$ref": "#/$defs/elementSchema" }
+      },
+      "if": { "properties": { "type": { "const": "array" } }, "required": ["type"] },
+      "then": { "required": ["items"] }
+    },
+
+    "elementSchema": {
+      "type": "object",
+      "required": ["type"],
+      "description": "数组元素结构。元素为对象时必须列出字段，且每个字段同样要求 type 与 description。",
+      "properties": {
+        "properties": { "type": "object", "additionalProperties": { "$ref": "#/$defs/describedField" } }
+      },
+      "if": { "properties": { "type": { "const": "object" } }, "required": ["type"] },
+      "then": { "required": ["properties"] }
     }
   }
 }

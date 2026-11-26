@@ -120,6 +120,30 @@ class CapabilityContract:
     def data_classification(self) -> str:
         return self.raw["data_classification"]
 
+    @property
+    def output_schema(self) -> Mapping[str, Any]:
+        return self.raw["output_schema"]
+
+    # ---- Code Mode ----
+    # 缺省一律按"不暴露"处理：未声明 code_mode 的能力只能被直接调用，
+    # 与数据范围的 fail-closed 是同一个思路。
+    @property
+    def code_mode_exposed(self) -> bool:
+        return bool(self.raw.get("code_mode", {}).get("exposed", False))
+
+    @property
+    def max_calls_per_execution(self) -> int | None:
+        if not self.code_mode_exposed:
+            return None
+        value = self.raw["code_mode"].get("max_calls_per_execution")
+        return int(value) if value is not None else None
+
+    @property
+    def result_visibility(self) -> str | None:
+        if not self.code_mode_exposed:
+            return None
+        return self.raw["code_mode"]["result_visibility"]
+
     # ---- 变更 ----
     def with_status(self, status: str) -> "CapabilityContract":
         """返回改了状态的副本。PoC 里用它在测试中把 draft 提升为 published。"""

@@ -1,6 +1,6 @@
 {
   "capability_id": "crm.customer.update_note",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "system_id": "crm",
   "business_domain": "crm.customer",
   "display_name": "更新客户跟进备注",
@@ -81,6 +81,12 @@
 
   "rate_limit": {
     "requests_per_minute": 30
+  },
+
+  "code_mode": {
+    "exposed": true,
+    "max_calls_per_execution": 5,
+    "result_visibility": "model_visible"
   },
 
   "examples": [

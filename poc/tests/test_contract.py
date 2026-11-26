@@ -45,6 +45,17 @@ def test_shipped_examples_are_valid(name: str):
         ("写入不记录最终状态", lambda d: d["audit_policy"].update(record_status=False)),
         ("版本号不是 SemVer", lambda d: d.update(version="1.0")),
         ("超时超过上限", lambda d: d.update(timeout_ms=999_999)),
+        # ---- 出参结构：Code Mode 下模型按出参写代码，结构不全只能靠猜 ----
+        ("输出数组未声明元素结构", lambda d: d["output_schema"]["properties"].update(tags={"type": "array", "description": "标签"})),
+        ("输出数组元素字段缺少说明", lambda d: d["output_schema"]["properties"].update(tags={"type": "array", "description": "标签", "items": {"type": "object", "properties": {"name": {"type": "string"}}}})),
+        ("输出字段缺少 description", lambda d: d["output_schema"]["properties"]["note_id"].pop("description")),
+        ("输出字段缺少 type", lambda d: d["output_schema"]["properties"]["note_id"].pop("type")),
+        # ---- Code Mode：一段脚本是新的执行单元，不能让它绕开风险分级 ----
+        ("高影响能力暴露给 Code Mode", lambda d: d.update(risk_level="high_impact")),
+        ("写操作暴露给 Code Mode 却不限调用次数", lambda d: d["code_mode"].pop("max_calls_per_execution")),
+        ("暴露给 Code Mode 却未声明结果可见性", lambda d: d["code_mode"].pop("result_visibility")),
+        ("restricted 数据允许原样回传模型", lambda d: d.update(data_classification="restricted")),
+        ("code_mode 字段拼写错误", lambda d: d["code_mode"].update(max_call=3)),
     ],
 )
 def test_invalid_documents_are_rejected(case: str, mutate):
@@ -64,6 +75,33 @@ def test_error_message_points_at_the_field():
 
     violations = exc.value.details["violations"]
     assert any("data_scope" in v["path"] for v in violations)
+
+
+def test_code_mode_is_opt_in():
+    """没写 code_mode 的旧契约仍然合法，且默认不暴露——Code Mode 是显式开启的能力，不是默认行为。"""
+    data = copy.deepcopy(_base())
+    data.pop("code_mode")
+    validate_contract(data)
+
+    contract = CapabilityContract(data)
+    assert contract.code_mode_exposed is False
+    assert contract.max_calls_per_execution is None
+    assert contract.result_visibility is None
+
+
+def test_high_impact_may_declare_not_exposed():
+    """高影响能力可以显式声明 exposed=false，规则只禁止暴露，不禁止声明。"""
+    data = copy.deepcopy(_base())
+    data["risk_level"] = "high_impact"
+    data["code_mode"] = {"exposed": False}
+    validate_contract(data)
+
+
+def test_shipped_examples_declare_code_mode():
+    erp = load_contract(EXAMPLES / "erp.order.search.json")
+    crm = load_contract(EXAMPLES / "crm.customer.update_note.json")
+    assert erp.code_mode_exposed and erp.result_visibility == "sandbox_only"
+    assert crm.code_mode_exposed and crm.max_calls_per_execution == 5
 
 
 def test_registry_rejects_silent_overwrite():
