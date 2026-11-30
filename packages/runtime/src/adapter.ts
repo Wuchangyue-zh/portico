@@ -9,7 +9,7 @@
  *
  * 第二层过滤必须基于 actor / dataScope，**不能**基于 params 里出现的任何身份字段。
  *
- * 对应 poc/src/portico_poc/adapters/base.py。偏差 D-02：网关超时后通过
+ * 对应 poc-python-final:poc/src/portico_poc/adapters/base.py。偏差 D-02：网关超时后通过
  * `signal` 通知适配器停止，Python 版只能丢下线程不管。
  */
 import type { CapabilityContract } from "@portico/contract";

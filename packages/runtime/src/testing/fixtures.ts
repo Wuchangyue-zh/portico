@@ -28,10 +28,10 @@ import { CapabilityRegistry } from "../registry.ts";
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 export const EXAMPLES = join(REPO_ROOT, "specs", "examples");
 
-/** 与 poc/tests/conftest.py 的 SECRET 相同。 */
+/** 与 poc-python-final:poc/tests/conftest.py 的 SECRET 相同。 */
 export const SECRET = "poc-only-not-a-real-key";
 
-/** 与 poc/tests/conftest.py 的 NOV_RANGE 相同。 */
+/** 与 poc-python-final:poc/tests/conftest.py 的 NOV_RANGE 相同。 */
 export const NOV_RANGE: Readonly<Record<string, string>> = {
   start_date: "2026-11-01",
   end_date: "2026-11-22",

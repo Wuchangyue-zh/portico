@@ -4,7 +4,7 @@
  * 写操作是这套系统最容易出事的地方，也是"自动执行不加审批"这个决定唯一的
  * 底气来源——如果幂等和版本控制不可靠，就必须回到人工审批，那产品价值就没了。
  *
- * 对应 poc/tests/test_write_semantics.py（8 项）。
+ * 对应 poc-python-final:poc/tests/test_write_semantics.py（8 项）。
  */
 import { describe, expect, it } from "vitest";
 

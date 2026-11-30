@@ -10,7 +10,7 @@
  *   - 用 0 端口让系统分配，避免与开发机上已跑的服务撞端口；
  *   - 在 finally 里关闭，Windows 与 Linux 行为一致（不依赖 SIGTERM）。
  *
- * 对应 poc/smoke_mcp.py。
+ * 对应 poc-python-final:poc/smoke_mcp.py。
  */
 import { createDemoApp } from "@portico/mock-legacy";
 import { startMcpServer } from "@portico/runtime";

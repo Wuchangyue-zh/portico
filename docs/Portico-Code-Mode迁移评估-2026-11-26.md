@@ -111,10 +111,10 @@ Portico MCP Server → Adapter（第二层：数据范围）
    - 默认值建议：`read_only` 为 `exposed: true`；`low_write` 为 `exposed: true` 并配较小的 `max_calls_per_execution`；`high_impact` 强制为 `false`。
    - **已于 2026-11-26 落地到 `specs/capability.schema.json`**（见 §5.1 的两项），示例契约升至 1.1.0。
 
-### 5.2 `poc/`
+### 5.2 `codegen/`（原计划落在 `poc/`，该目录已在迁移第 6 步删除）
 
-- 新增 `codegen/`：从 Contract 生成 Python 桩（含类型和 docstring），每个桩内部只做一件事：通过 Master Agent 的 MCP Client 调用 `tools/call`。
-- 新增测试 `test_p13_code_mode_authz.py`，断言：
+- 新增 `codegen/`：从 Contract 生成类型化桩（含类型和 docstring），每个桩内部只做一件事：通过 Master Agent 的 MCP Client 调用 `tools/call`。参考实现仍可从附注 tag `poc-python-final` 检出。
+- 新增测试（TypeScript 版，名称沿用 Python 时代的 `test_p13_*` 约定），断言：
   - 沙箱内调用越权能力，返回值与"能力不存在"一致（复用现有的防枚举文案）；
   - 沙箱内无法读取 `PORTICO_GATEWAY_SECRET` 和任何 `X-Obot-*` 头；
   - 写操作超过 `max_calls_per_execution` 时被拒绝；

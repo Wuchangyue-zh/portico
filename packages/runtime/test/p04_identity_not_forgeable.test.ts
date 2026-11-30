@@ -3,7 +3,7 @@
  *
  * 这里只放纯身份/目录的单元测试；依赖 mock ERP 适配器的用例在
  * examples/mock-legacy/test/p04_identity_not_forgeable.test.ts（同一批测试名）。
- * 对应 poc/tests/test_p04_identity_not_forgeable.py。
+ * 对应 poc-python-final:poc/tests/test_p04_identity_not_forgeable.py。
  */
 import { createHmac } from "node:crypto";
 

@@ -1,7 +1,7 @@
 /**
  * 示例接线：把 mock ERP / CRM 适配器接到 MCP 服务上。
  *
- * 与 poc/src/portico_poc/mcp_adapter/server.py 的 build_group_policies + PorticoMcpApp
+ * 与 poc-python-final:poc/src/portico_poc/mcp_adapter/server.py 的 build_group_policies + PorticoMcpApp
  * 组装方式对应。放在 mock-legacy 而不是 runtime，是因为 runtime 不能依赖 mock 适配器。
  *
  * 这里的组策略是**示例**：真实部署时从企业 IdP 的组定义或配置中心加载。

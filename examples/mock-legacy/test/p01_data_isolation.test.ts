@@ -4,7 +4,7 @@
  * 这是整个项目最核心的断言。如果这条不成立，产品就没有存在意义——
  * 员工会看到一个"能跨系统问数"的假象，然后用它读到不该读的数据。
  *
- * 对应 poc/tests/test_p01_data_isolation.py（4 项）。
+ * 对应 poc-python-final:poc/tests/test_p01_data_isolation.py（4 项）。
  */
 import { describe, expect, it } from "vitest";
 

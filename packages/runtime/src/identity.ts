@@ -9,7 +9,7 @@
  * 员工离职或授权被撤销后，那个令牌在过期前依然有效。BR-004 要求撤销立即生效，
  * 所以权限与数据范围必须在每次调用时从服务端目录重新解析。
  *
- * 对应 poc/src/portico_poc/identity.py。
+ * 对应 poc-python-final:poc/src/portico_poc/identity.py。
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 

@@ -3,7 +3,7 @@
  *
  * 依赖网关与 mock 适配器的用例（数据范围并集）在
  * examples/mock-legacy/test/p02_no_privilege_accumulation.test.ts。
- * 对应 poc/tests/test_p02_no_privilege_accumulation.py。
+ * 对应 poc-python-final:poc/tests/test_p02_no_privilege_accumulation.py。
  */
 import { describe, expect, it } from "vitest";
 

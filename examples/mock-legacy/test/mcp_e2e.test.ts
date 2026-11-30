@@ -1,7 +1,7 @@
 /**
  * 端到端：模拟 Obot 注入归属头后调用 MCP 工具。
  *
- * 对应 poc/tests/test_mcp_e2e.py（11 项）。
+ * 对应 poc-python-final:poc/tests/test_mcp_e2e.py（11 项）。
  *
  * 与 Python 版的两处差别（都在迁移计划里有登记）：
  *   - D-03：两条依赖 FastMCP 内部结构（`_tool_manager`）的用例，改为通过 SDK 客户端

@@ -16,7 +16,8 @@
     "smoke:node": "node examples/mock-legacy/src/smoke.ts",
     "demo": "node scripts/demo.ts",
     "mcp:serve": "node scripts/mcp-server.ts",
-    "smoke:mcp": "node scripts/smoke-mcp.ts"
+    "smoke:mcp": "node scripts/smoke-mcp.ts",
+    "mcp:forensics": "node scripts/mcp-forensics.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

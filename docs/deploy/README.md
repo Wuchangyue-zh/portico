@@ -1,0 +1,223 @@
+# 把 Portico 挂到 Obot 上（TypeScript 版）
+
+本文是操作手册。它由 `poc/DEPLOY-OBOT.md` 迁移而来（PoC 已在迁移第 6 步删除，
+参考实现保留在附注 tag `poc-python-final` 上），**启动方式改为 TypeScript 版**。
+
+依据：Obot `1bdd468`（v0.28.2，2026-11-20）的源码阅读，以及本机对 TS 版的实测。
+
+> 证据等级：`[源码]` 已读 Obot/Portico 源码确认 · `[实测]` 本机跑过 · `[未验证]` 需在有 Docker / Obot 的环境补测
+
+---
+
+## 0. 前置条件
+
+### 0.1 Obot 侧
+
+| 项 | 说明 |
+|---|---|
+| 容器运行时 | **必需**。`MCPRuntimeBackend` 只有 `docker` / `kubernetes` / `k8s` 三个取值，没有"不启用" `[源码]` |
+| 数据库 | **可选**。默认 DSN 是 `sqlite://file:obot.db?...`，无需 PostgreSQL `[实测]` |
+| 端口 | 默认 8080（HTTP），内部 apiserver 另起一个端口 `[实测]` |
+
+启动命令（本机实测有效，除 Docker 外全部通过）：
+
+```bash
+./obot.exe server \
+  --http-listen-port 8080 \
+  --mcpruntime-backend docker \
+  --disable-update-check
+```
+
+启动日志中应看到：
+
+```
+Connecting to database  dsn=sqlite://file:obot.db?...
+Database migrations completed successfully
+```
+
+若出现 `failed to initialize Docker backend`，即缺 Docker，属本文档覆盖面之外。
+（官方推荐的 `docker run` 命令带 `-v /var/run/docker.sock:/var/run/docker.sock`，
+这意味着拥有创建 MCP Server 权限的 Obot 用户可以操作宿主机 Docker，生产环境不要这样部署。）
+
+### 0.2 Portico 侧
+
+| 项 | 说明 |
+|---|---|
+| Node.js | **≥ 24.18.0**（`package.json` 的 `engines`；源码由 Node 原生类型擦除直接运行，不需要构建） |
+| pnpm | 10.28.0（`packageManager` 字段已固定） |
+
+```bash
+pnpm install --frozen-lockfile
+```
+
+## 1. 启动 Portico
+
+```bash
+PORTICO_GATEWAY_SECRET="$(openssl rand -hex 32)" \
+PORTICO_HOST=127.0.0.1 \
+PORTICO_PORT=8099 \
+pnpm mcp:serve
+```
+
+记下这个 `PORTICO_GATEWAY_SECRET`，第 2.3 步要用。
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `PORTICO_GATEWAY_SECRET` | 无（**必填**） | 网关共享密钥。**至少 16 个字符**，且不能全是空白；不满足则进程以退出码 1 结束 |
+| `PORTICO_HOST` | `127.0.0.1` | 监听地址。默认只绑本机；空串或全空白会被拒绝（不会悄悄绑到 `0.0.0.0`） |
+| `PORTICO_PORT` | `8099` | 只接受 1–65535 的十进制整数；`0`、`0x1f90`、`1e3`、空串都会让进程以退出码 1 结束 |
+| `PORTICO_ORG_ID` | `org-demo` | 租户 ID，写进审计与 actor |
+
+适配器暴露 streamable HTTP 端点：`http://<host>:8099/mcp`。
+
+**默认绑 127.0.0.1 是有意的。** 这个端点没有 TLS，只该被同一台机器或同一 Pod 内的网关访问。
+跨机部署时，把它放在私有网络里（见 2.4），而不是改成 `0.0.0.0` 了事；确实要绑所有地址时显式写
+`PORTICO_HOST=0.0.0.0`，别依赖"留空"。
+
+### 验证启动
+
+```bash
+pnpm smoke:mcp
+```
+
+它会自己在随机端口起一份服务、跑完六步、再关掉，不依赖上面那个常驻进程。期望输出：
+
+```
+[1] 握手成功 server=portico version=0.0.0
+[2] 工具列表 ["crm_customer_update_note","erp_order_search","list_capabilities"]
+[3] 华南销售 → 区域=["south-china"] 行数=30
+[4] 华北销售 → 区域=["north-china"] 行数=30
+[5] 越区查询 → FORBIDDEN
+[6] 伪造身份（无网关密钥）→ HTTP 401 拒绝
+```
+
+`[6]` 是 HTTP 401 而不是工具级的 `UNAUTHORIZED`：D-33 之后，**所有** `/mcp` 请求都先校验
+网关密钥，没有密钥连握手都过不去。
+
+## 2. 在 Obot 中注册为 remote MCP Server
+
+### 2.1 runtime 必须是 `remote`
+
+`[源码]` `apiclient/types/obotheaders.go`：
+
+```go
+func SupportsObotHeaders(runtime Runtime) bool {
+    return runtime == RuntimeRemote || runtime == RuntimeContainerized
+}
+```
+
+`runtime=openapi`（Obot 自带的 OpenAPI 自动包装）**拿不到**调用人归属头。
+带身份与细粒度数据权限的能力，一律走 remote——这是本项目不用 Obot OpenAPI hosting 的代码级依据。
+
+### 2.2 勾选 injectObotHeaders
+
+至少要勾这两个：
+
+| Header | 用途 |
+|---|---|
+| `X-Obot-User-Id` | 数据归属键（例如客户 owner 比对） |
+| `X-Obot-IDP-Groups` | 权限与数据范围来源，CSV 编码 |
+
+可选：`X-Obot-User-Name`、`X-Obot-User-Email`、`X-Obot-IDP-User-Id`。
+
+`[源码]` 组的取值来自 `caller.GetExtra()["auth_provider_groups"]`——即企业 IdP 登录时带过来的
+组声明，不是 Obot 自己维护的。所以组名必须和你 IdP 里的组名一致。
+
+### 2.3 配置网关共享密钥（静态 header）
+
+```
+X-Portico-Gateway-Secret: <第 1 步生成的那个值>
+```
+
+**这个头必须注入到每一个请求上，不只是 `tools/call`。** D-33 之后，Portico 的 HTTP 层在
+协议处理之前校验它，`initialize`、`tools/list`、`GET`（SSE）一视同仁，没带就是 401。
+`[未验证]` 需在 Obot 上确认：把静态 header 配在 MCP Server 上时，它对握手与列表请求同样生效。
+
+**为什么必须有这个头**：`[源码]` Obot 的 `pkg/mcp/attribution` 包里只有 `Strip`（剥掉客户端
+自带的同名头）和 `ForCaller`（从已验签的 caller 派生），**没有任何 HMAC 或签名**。
+`X-Obot-*` 是明文 HTTP 头。谁能让请求打到适配器的 8099 端口，谁就能伪造
+`X-Obot-User-Id: 管理员`。
+
+共享密钥只是纵深防御，**真正的边界是网络隔离**：
+
+- 适配器监听在只有 Obot 可访问的网段 / NetworkPolicy
+- 不要给 8099 做公网端口映射
+- 有条件时上 mTLS
+
+对应能力契约里的 `actor_propagation.bypass_protection` 字段——它在 schema 里是强制的，
+写不出答案的适配器不得发布。
+
+### 2.4 网络与请求头的额外约束
+
+| 约束 | 原因 |
+|---|---|
+| 归属头与密钥头**不得重复** | Node 会把同名头用 `", "` 合并。Portico 在 `rawHeaders` 层检测重复并返回 400（D-30）；经合并后的值无法判断哪个是真的 |
+| 单个受关注头 ≤ 2048 字符 | 超长直接 `Unauthorized`（D-31），且这项检查先于密钥比对 |
+| 归属头不得含 CR/LF | CSV 解析会拒绝（D-29）。HTTP 本身也不允许，正常不会遇到 |
+| 组列表用单行 CSV | 引号内的换行可以，引号外的不行 |
+
+## 3. 验证接得对不对
+
+### 3.1 协议级冒烟（不需要 Obot）
+
+见第 1 节的 `pnpm smoke:mcp`。
+
+### 3.2 取证：看清 Obot 到底注入了什么
+
+```bash
+PORTICO_GATEWAY_SECRET=... PORTICO_HOST=127.0.0.1 PORTICO_PORT=8099 \
+  node scripts/mcp-forensics.ts
+```
+
+每个请求会在 stderr 打一行：
+
+```
+ATTRIBUTION {"x-obot-user-id":"U-1001","x-obot-idp-groups":"portico-sales-south","_gateway_secret":"ok","_method":"POST","_path":"/mcp","_ts":"19:13:31"}
+```
+
+只记头名与值、密钥只记 `absent` / `ok` / `wrong` 三态，**不记密钥的值**。
+重复的头会多一个 `<name>__count` 字段。
+
+### 3.3 接入 Obot 后要补的验证（`[未验证]`）
+
+| 项 | 怎么看 |
+|---|---|
+| P01 双员工隔离 | 用两个 IdP 账号登录同一个 Obot，调同一工具，看返回区域 |
+| P04 归属头真实性 | 用 3.2 的取证入口，确认 `x-obot-user-id` 与登录账号一致 |
+| P06 绕过网关 | 找到适配器地址直接 POST，不带密钥头，应被 401 拒绝 |
+| P02 Profile 叠加 | 给同一用户勾多个 Profile，确认有效工具集没有意外放宽 |
+
+## 4. 容器化
+
+`docs/deploy/Dockerfile` 是 Node 24 版（原先的 Python 镜像已随 `poc/` 删除）。
+它把仓库的 `specs/` 与 `packages/`、`examples/`、`scripts/` 一起拷进镜像，因为
+契约 schema 是按仓库相对路径读取的。
+
+```bash
+docker build -f docs/deploy/Dockerfile -t portico:dev .
+docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
+```
+
+镜像内默认 `PORTICO_HOST=0.0.0.0`（容器里必须监听外部接口），所以**端口映射要绑到
+`127.0.0.1`**，不要把 8099 暴露到宿主机的公网接口。
+
+`[未实测]` 本机没有 Docker，镜像未经 `docker build` 验证。首次使用时请先构建一次，
+再按第 3 节验证。
+
+## 5. 已知的坑
+
+| 坑 | 说明 |
+|---|---|
+| `injectObotHeaders` 在 vMCP 层是**并集** `[源码]` | `pkg/mcp/vmcp.go` 用 `map[ObotHeader]struct{}` 聚合各组件的头。聚合后某些组件会收到本来没要求的头——适配器不能假设"收到了这个头就说明我真的需要它" |
+| 组件网关会复用连接 JWT | `[源码]` 注释写明 connection 的 JWT 可能属于早先的请求，因此内部复合网关只转发"本次请求选中的值"，不做重新派生 |
+| 未启用 auth 时归属头为空 | 评测模式（无认证）下没有 caller，`ForCaller` 返回空，适配器会 fail-closed 拒绝。这是预期行为 |
+| 只配 `X-Obot-User-Id` 不够 | 权限与数据范围来自组。只配 user id 会导致 actor 无任何权限，能力全部不可见 |
+| 静态 header 只加在 `tools/call` 上 | D-33 之后会 401。见 2.3 |
+
+## 6. 下一步
+
+1. 装上 Docker（或用 WSL2 里的 Docker），把 Obot 真正跑起来
+2. 按本手册注册适配器，补测 3.3 的四项
+3. 把 `examples/mock-legacy/src/erp.ts` 换成真实 ERP 的 REST 调用——契约与鉴权链不用改

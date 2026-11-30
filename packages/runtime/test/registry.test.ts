@@ -1,7 +1,7 @@
 /**
  * 注册中心测试。
  *
- * test_registry_rejects_silent_overwrite 来自 poc/tests/test_contract.py，
+ * test_registry_rejects_silent_overwrite 来自 poc-python-final:poc/tests/test_contract.py，
  * 第 2 步因依赖 runtime 推迟到这里，测试名保持不变。
  * 其余是第 3 步新增的：注册时校验契约、注册时预编译 input_schema、版本排序。
  */

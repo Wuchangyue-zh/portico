@@ -5,7 +5,7 @@
  * "模型"（检索与选工具）、"网关"（鉴权与收紧参数）、"适配器"（执行与过滤）
  * 读到的同一份东西。所以它必须在注册时就校验，而不是运行期碰运气。
  *
- * 对应 poc/src/portico_poc/contract.py。
+ * 对应 poc-python-final:poc/src/portico_poc/contract.py。
  */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";

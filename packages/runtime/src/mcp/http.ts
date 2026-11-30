@@ -18,7 +18,7 @@
  *    普通对象上 `obj["__proto__"] = v` 不会形成自有键：键要么丢失、要么替换原型。
  *    两种结果都是悄悄改写调用方的请求，所以在这里直接拒绝。
  *
- * 对应 poc/src/portico_poc/mcp_adapter/server.py 的 FastMCP 传输层；Python 那边
+ * 对应 poc-python-final:poc/src/portico_poc/mcp_adapter/server.py 的 FastMCP 传输层；Python 那边
  * 由 Starlette 解析请求，没有前两个问题（但也没有等价的处理，属 R-21 的同类风险）。
  */
 import { createServer } from "node:http";

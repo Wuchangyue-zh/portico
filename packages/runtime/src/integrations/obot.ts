@@ -16,7 +16,7 @@
  * 一个共享密钥头，由 Obot 的 MCP Server 配置里的静态 header 携带。
  * 这只是纵深防御的一层，**真正的边界是网络隔离**。
  *
- * 对应 poc/src/portico_poc/mcp_adapter/attribution.py。
+ * 对应 poc-python-final:poc/src/portico_poc/mcp_adapter/attribution.py。
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 

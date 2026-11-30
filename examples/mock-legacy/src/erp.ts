@@ -6,7 +6,7 @@
  *     第二层（本文件）用 ctx.dataScope 再过滤一次
  * 不是冗余——第一层可能被改错，第二层是最后一道防线，且它离数据最近。
  *
- * 翻页游标的设计约束（对应 poc/src/portico_poc/adapters/mock_erp.py）：
+ * 翻页游标的设计约束（对应 poc-python-final:poc/src/portico_poc/adapters/mock_erp.py）：
  *     - keyset 游标：记录上一页最后一行的 (order_date, order_id)，按稳定排序向后取，
  *       不用 offset——源数据在翻页期间新增或删除时，offset 会漏行或重复。
  *     - 游标**不携带任何权限信息**。每一页的数据范围都由当次 ctx 重新计算，

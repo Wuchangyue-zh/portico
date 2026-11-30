@@ -4,7 +4,7 @@
  * 只测试"正确的东西能通过"是没用的——真正的价值在于拦住那些看起来合理、
  * 实际上会让权限体系失效的声明。下面每一条都对应一个曾经被写松过的角度。
  *
- * 对应 poc/tests/test_contract.py（30 项）。测试名与 Python 版逐一对应。
+ * 对应 poc-python-final:poc/tests/test_contract.py（30 项）。测试名与 Python 版逐一对应。
  *
  * 关于命名：pytest 把参数化用例渲染成 `test_xxx[case]` 一个字符串；Vitest 把
  * describe 与 it 两级拼起来，等价的名字是
@@ -213,10 +213,14 @@ describe("test_contract.py", () => {
   /**
    * 路径黄金测试（D-10）：22 个用例逐一断言 violations 的 path 列表，顺序也算。
    *
-   * 期望值不是手抄的：在本机用 Python 的 jsonschema 对同一批变更跑
+   * 期望值不是手抄的：用 Python 的 jsonschema 对同一批变更跑
    * `sorted(iter_errors(...), key=lambda e: list(e.path))`，再取
-   * `"/".join(path) or "<root>"`，把输出原样粘到这里。生成脚本只读 poc/ 与
-   * specs/，没有改动它们。
+   * `"/".join(path) or "<root>"`，把输出原样粘到这里。
+   *
+   * 当时的工作目录是 `poc/`，它已在第 6 步删除；参考实现保留在附注 tag
+   * `poc-python-final` 上，从那里 `git worktree add` 出来即可重跑（命令见
+   * `tools/golden/README.md` 的"复现"一节）。生成脚本只读参考实现与 specs/，
+   * 没有改动它们。
    */
   const expectedPaths: Readonly<Record<string, readonly string[]>> = {
     "纯读能力声明了副作用": ["risk_level", "side_effect"],

@@ -3,7 +3,7 @@
  * ctx.actor / ctx.dataScope 做过滤，不能相信 params 里的任何身份字段。
  *
  * 纯身份/目录的用例在 packages/runtime/test/p04_identity_not_forgeable.test.ts。
- * 对应 poc/tests/test_p04_identity_not_forgeable.py。
+ * 对应 poc-python-final:poc/tests/test_p04_identity_not_forgeable.py。
  */
 import { describe, expect, it } from "vitest";
 

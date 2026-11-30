@@ -5,7 +5,7 @@
  *     1. 拿到网关地址后直接调用，跳过 Portal 的一切前端校验
  *     2. 靠"报错不同"区分"能力存在但你没权限"和"能力不存在"
  *
- * 对应 poc/tests/test_p06_bypass_and_enumeration.py（5 项）。
+ * 对应 poc-python-final:poc/tests/test_p06_bypass_and_enumeration.py（5 项）。
  */
 import { join } from "node:path";
 

@@ -1,7 +1,7 @@
 /**
  * 策略判定：默认拒绝、fail-closed、越权显式报错。
  *
- * 对应 poc/src/portico_poc/policy.py。Python 侧没有单独的 policy 测试文件，
+ * 对应 poc-python-final:poc/src/portico_poc/policy.py。Python 侧没有单独的 policy 测试文件，
  * 这些断言散在 P01/P02 里（在 mock-legacy 的集成测试中被完整覆盖）；
  * 这里补的是策略函数本身的单元级断言，便于定位失败点。
  */

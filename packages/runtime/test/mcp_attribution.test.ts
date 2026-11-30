@@ -4,7 +4,7 @@
  * 这一层是整个适配器的信任入口。它一旦出错，后面所有鉴权都是装饰品：
  * 如果伪造一个 Header 就能变成任意用户，两层鉴权全白做。
  *
- * 对应 poc/tests/test_mcp_attribution.py（12 项）。
+ * 对应 poc-python-final:poc/tests/test_mcp_attribution.py（12 项）。
  */
 import { describe, expect, it } from "vitest";
 

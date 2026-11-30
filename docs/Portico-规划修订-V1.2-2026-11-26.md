@@ -55,7 +55,7 @@ Portico 的选择：
 | 层 | 做什么 | 自研还是复用 | 现有资产 |
 |---|---|---|---|
 | 接入 Connect | 读取源码或 API 文档，提取能力；生成契约草案（含源码出处、风险等级、识别出的权限检查点）；人工审核；生成适配器、身份透传接口和回归测试 | 自研为主。生成环节先评估 legacy2mcp 等开源工具，能复用的就复用 | 能力契约 Schema |
-| 运行 Runtime | 按员工身份执行能力；能力层授权；写操作的幂等与乐观锁；审计业务结果 | 自研。大规模部署时可在前面加 Obot 或 agentgateway | PoC 中的 gateway、policy、registry、mcp_adapter，以及 97 项测试 |
+| 运行 Runtime | 按员工身份执行能力；能力层授权；写操作的幂等与乐观锁；审计业务结果 | 自研。大规模部署时可在前面加 Obot 或 agentgateway | TypeScript 版 `packages/contract` 与 `packages/runtime`（网关、策略、注册中心、MCP 服务），97 项测试已全部移植 |
 | 控制 Console | 角色×能力勾选；数据范围展示与验证；审计；能力发布 | 自研。MVP 可先做 CLI 加简单网页 | 无 |
 | 使用 入口 | 员工下达任务，AI 规划步骤并调用能力 | 复用 MCP 客户端；参考 Agent 只做薄封装 | 无 |
 
@@ -180,7 +180,7 @@ Portico 的选择：
 ## 12. 对现有工件的影响
 
 - **能力契约 Schema**：结构不用改。三条路径分别对应现有的三种 `actor_propagation`：路径 A 对应 `trusted_gateway_header`，路径 B 对应 `oauth_delegated`，路径 C 对应 `service_account_with_actor_validation`。M2 前可能会新增"写操作执行策略"字段（自动 / 员工确认 / 禁止），到时按变更管理补 ADR 和测试。
-- **`poc/`**：作为 Python 参考实现冻结，等价移植为 TypeScript 的 `packages/contract`、`packages/runtime` 和 `examples/mock-legacy`；验收通过后删除（git 历史和 tag `poc-python-final` 仍保留）。mock ERP/CRM 在 TS 版中继续演进为示例旧系统。
+- **`poc/`**：原 Python 参考实现，等价移植为 TypeScript 的 `packages/contract`、`packages/runtime` 和 `examples/mock-legacy` 后，已于迁移第 6 步删除；git 历史与附注 tag `poc-python-final` 仍保留，`tools/golden/` 从该 tag 重算跨语言黄金向量。mock ERP/CRM 在 TS 版中继续演进为示例旧系统。
 - **ADR-002**：结论从"Obot 为底座"改为"Runtime 自带最小网关能力，Obot / agentgateway 为可选集成"。理由有三：
   - 开源产品的安装必须简单；
   - Obot Community 版有 100 用户上限，与开源分发冲突；

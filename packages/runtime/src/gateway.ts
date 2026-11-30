@@ -5,7 +5,7 @@
  * 但 Master Agent 与业务适配器只认这个接口，不认 Obot 的私有 API——
  * 这样换网关不用改业务代码，也不会被某个网关的权限模型绑定。
  *
- * 对应 poc/src/portico_poc/gateway.py。偏差 D-02：线程池超时改为
+ * 对应 poc-python-final:poc/src/portico_poc/gateway.py。偏差 D-02：线程池超时改为
  * Promise.race + AbortController，超时后适配器会收到中止信号。
  */
 import { randomUUID } from "node:crypto";

@@ -2,7 +2,7 @@
  * P02 阻断项：多角色/多 Profile 叠加不能意外放宽权限（需要网关与 mock 适配器的部分）。
  *
  * 纯目录/注册中心的用例在 packages/runtime/test/p02_no_privilege_accumulation.test.ts。
- * 对应 poc/tests/test_p02_no_privilege_accumulation.py。
+ * 对应 poc-python-final:poc/tests/test_p02_no_privilege_accumulation.py。
  */
 import { describe, expect, it } from "vitest";
 

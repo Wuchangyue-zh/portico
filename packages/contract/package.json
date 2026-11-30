@@ -2,7 +2,7 @@
   "name": "@portico/contract",
   "version": "0.0.0",
   "private": true,
-  "description": "能力契约的加载与校验（对应 poc/src/portico_poc/contract.py）",
+  "description": "能力契约的加载与校验（对应 poc-python-final:poc/src/portico_poc/contract.py）",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
