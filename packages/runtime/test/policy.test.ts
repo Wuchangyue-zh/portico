@@ -109,4 +109,52 @@ describe("policy.authorize", () => {
 
     expect(() => authorize(actor, broken, {})).toThrow(TypeError);
   });
+
+  // ---- D-15：维度值的类型 ----
+
+  it("D-15 维度值不是 string 或 string[] 时拒绝（不做 String() 强转）", () => {
+    // policy 跑在入参校验之前，看到的是模型原样给的参数。旧实现用 String(value)
+    // 强转：{toString: () => "south-china"} 这种对象就能命中授权值。
+    const directory = makeDirectory();
+    const actor = actorFor(makeIdp(directory), "U-1001");
+
+    const bad: unknown[] = [
+      123,
+      true,
+      null,
+      { region: "south-china" },
+      ["south-china", 42],
+      { toString: () => "south-china" },
+    ];
+
+    for (const value of bad) {
+      const decision = authorize(actor, erpContract(), { ...NOV_RANGE, region: value });
+      expect(decision.allowed, JSON.stringify(String(value))).toBe(false);
+    }
+  });
+
+  it("D-15 维度值是字符串数组且都在范围内时放行", () => {
+    const directory = makeDirectory();
+    const actor = actorFor(makeIdp(directory), "U-1001");
+
+    const decision = authorize(actor, erpContract(), { ...NOV_RANGE, region: ["south-china"] });
+
+    expect(decision.allowed).toBe(true);
+  });
+
+  it("原型链上的同名属性不算「调用方传了这个维度」（用 Object.hasOwn 判断）", () => {
+    // 用 in 判断会被原型链骗过：params 自己没写 region，但原型上有，
+    // 就会被当成显式请求去校验——那是在替调用方编造参数。
+    const directory = makeDirectory();
+    const actor = actorFor(makeIdp(directory), "U-1001");
+    const params = Object.assign(Object.create({ region: "north-china" }) as Record<string, unknown>, NOV_RANGE);
+
+    expect("region" in params).toBe(true);
+    expect(Object.hasOwn(params, "region")).toBe(false);
+
+    const decision = authorize(actor, erpContract(), params);
+
+    expect(decision.allowed).toBe(true);
+    expect(decision.dataScope["region"]).toEqual(new Set(["south-china"]));
+  });
 });

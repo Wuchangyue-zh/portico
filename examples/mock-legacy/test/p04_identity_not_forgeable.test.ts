@@ -59,7 +59,7 @@ describe("test_p04_identity_not_forgeable.py", () => {
     ).rejects.toBeInstanceOf(Forbidden);
   });
 
-  it("test_adapter_ignores_spoofed_actor_fields", () => {
+  it("test_adapter_ignores_spoofed_actor_fields", async () => {
     // params 里塞伪造身份字段，不改变数据范围——过滤只认 ctx.actor / ctx.dataScope。
     const { erp, actorSouth } = makeWorld();
 
@@ -75,13 +75,12 @@ describe("test_p04_identity_not_forgeable.py", () => {
       { region: ["south-china"] },
     );
 
-    // 适配器是同步实现（与 Python 版一致），直接断言返回与抛错
-    const payload = erp.execute(ctx);
+    const payload = await erp.execute(ctx);
     const rows = payload["rows"] as Row[];
     expect(new Set(rows.map((row) => row.region))).toEqual(new Set(["south-china"]));
   });
 
-  it("test_adapter_rejects_spoofed_region_even_if_policy_were_bypassed", () => {
+  it("test_adapter_rejects_spoofed_region_even_if_policy_were_bypassed", async () => {
     // 即便网关策略被绕过，适配器自己也会拒绝越权区域——第二层是最后一道防线。
     const { erp, actorSouth } = makeWorld();
 
@@ -91,16 +90,16 @@ describe("test_p04_identity_not_forgeable.py", () => {
       { region: ["south-china"] },
     );
 
-    expect(() => erp.execute(ctx)).toThrow(Forbidden);
+    await expect(erp.execute(ctx)).rejects.toBeInstanceOf(Forbidden);
   });
 
-  it("test_adapter_fails_closed_without_scope", () => {
+  it("test_adapter_fails_closed_without_scope", async () => {
     // 适配器拿不到范围时必须拒绝，不能退化成"不过滤"。
     const { erp, actorSouth } = makeWorld();
 
     const ctx = contextFor(actorSouth, { start_date: "2026-11-01", end_date: "2026-11-22" }, {});
 
-    expect(() => erp.execute(ctx)).toThrow(Forbidden);
+    await expect(erp.execute(ctx)).rejects.toBeInstanceOf(Forbidden);
   });
 
   it("test_unknown_extra_field_rejected_by_schema", async () => {
@@ -110,5 +109,42 @@ describe("test_p04_identity_not_forgeable.py", () => {
     await expect(
       gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, subject_id: "U-1002" }),
     ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  // ---- D-13：游标段的字符集 ----
+
+  it("D-13 游标段必须是 base64url 字符集：同低字节的非 ASCII 字符会被拒", async () => {
+    // 与令牌同一个问题：签名用 "ascii" 编码，'A' 与 'Ł'（U+0141）得到相同的签名输入。
+    const { erp, actorSouth } = makeWorld();
+    const base = { start_date: "2026-11-01", end_date: "2026-11-22", page_size: 5 };
+    const first = await erp.execute(contextFor(actorSouth, base, { region: ["south-china"] }));
+    const cursor = String(first["next_cursor"]);
+    const [body = "", signature = ""] = cursor.split(".");
+
+    const index = body.search(/[A-Za-z0-9]/);
+    const ascii = body[index] ?? "A";
+    const forgedBody = `${body.slice(0, index)}${String.fromCodePoint(0x100 + (ascii.codePointAt(0) ?? 0))}${body.slice(index + 1)}`;
+    expect(Buffer.from(forgedBody, "ascii")).toEqual(Buffer.from(body, "ascii"));
+
+    await expect(
+      erp.execute(
+        contextFor(actorSouth, { ...base, cursor: `${forgedBody}.${signature}` }, { region: ["south-china"] }),
+      ),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it("游标参数不是字符串时返回统一的 CURSOR_ERROR", async () => {
+    // 原来 optionalText 在 try 外面，会抛出"参数类型错误：期望字符串"，
+    // 让调用方能区分"类型不对"与"签名不对"。统一成同一句话。
+    const { erp, actorSouth } = makeWorld();
+    const base = { start_date: "2026-11-01", end_date: "2026-11-22", page_size: 5 };
+
+    const error = await erp
+      .execute(contextFor(actorSouth, { ...base, cursor: 12_345 }, { region: ["south-china"] }))
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as ValidationError).details["field"]).toBe("cursor");
+    expect((error as Error).message).toContain("游标无效或与本次查询条件不匹配");
   });
 });

@@ -5,15 +5,32 @@
  * examples/mock-legacy/test/p04_identity_not_forgeable.test.ts（同一批测试名）。
  * 对应 poc/tests/test_p04_identity_not_forgeable.py。
  */
+import { createHmac } from "node:crypto";
+
 import { describe, expect, it } from "vitest";
 
 import { IdentityProvider, Unauthorized } from "../src/index.ts";
-import { makeDirectory, makeIdp } from "./fixtures.ts";
+import { SECRET, makeDirectory, makeIdp } from "./fixtures.ts";
 
 function decodePayload(token: string): Record<string, unknown> {
   const payloadB64 = token.split(".")[1] ?? "";
   const json = Buffer.from(payloadB64, "base64url").toString("utf8");
   return JSON.parse(json) as Record<string, unknown>;
+}
+
+/** 用测试密钥手工签一个令牌，用来构造"合法签名 + 奇怪载荷"的用例。 */
+function signForTest(claims: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const signature = createHmac("sha256", SECRET)
+    .update(`${header}.${payload}`, "ascii")
+    .digest("base64url");
+  return `${header}.${payload}.${signature}`;
+}
+
+/** 把某个 ASCII 字符换成"低字节相同"的非 ASCII 字符（U+0100 + code）。 */
+function sameLowByteNonAscii(char: string): string {
+  return String.fromCodePoint(0x100 + (char.codePointAt(0) ?? 0));
 }
 
 describe("test_p04_identity_not_forgeable.py", () => {
@@ -89,5 +106,86 @@ describe("test_p04_identity_not_forgeable.py", () => {
     const idp = makeIdp();
 
     expect(() => idp.issue("U-9999")).toThrow(Unauthorized);
+  });
+
+  // ---- D-13：令牌段的字符集 ----
+
+  it("D-13 令牌段必须是 base64url 字符集：同低字节的非 ASCII 字符会被拒", () => {
+    // 漏洞复现：Node 的 "ascii" 编码只保留低字节，把 header 里的 'A' 换成
+    // 'Ł'（U+0141，低字节 0x41）后，签名输入字节完全相同，签名照样通过。
+    // 这样同一个令牌可以有无数种写法，令牌就不再是不透明的了。
+    const idp = makeIdp();
+    const token = idp.issue("U-1001");
+    const [header = "", payload = "", signature = ""] = token.split(".");
+    const index = header.search(/[A-Za-z0-9]/);
+    expect(index).toBeGreaterThanOrEqual(0);
+
+    const ascii = header[index] ?? "A";
+    const forged = `${header.slice(0, index)}${sameLowByteNonAscii(ascii)}${header.slice(index + 1)}`;
+
+    // 前提：这两个字符的低字节确实相同，否则这条用例测不到点子上
+    expect(Buffer.from(forged, "ascii")).toEqual(Buffer.from(header, "ascii"));
+    expect(forged).not.toBe(header);
+
+    expect(() => idp.authenticate(`${forged}.${payload}.${signature}`)).toThrow(Unauthorized);
+  });
+
+  it("D-13 载荷段的非 ASCII 字符同样被拒", () => {
+    const idp = makeIdp();
+    const token = idp.issue("U-1001");
+    const [header = "", payload = "", signature = ""] = token.split(".");
+    const index = payload.search(/[A-Za-z0-9]/);
+    const ascii = payload[index] ?? "A";
+    const forged = `${payload.slice(0, index)}${sameLowByteNonAscii(ascii)}${payload.slice(index + 1)}`;
+
+    expect(() => idp.authenticate(`${header}.${forged}.${signature}`)).toThrow(Unauthorized);
+  });
+
+  it("D-13 签名段必须是 base64url 字符集", () => {
+    const idp = makeIdp();
+    const token = idp.issue("U-1001");
+    const [header = "", payload = "", signature = ""] = token.split(".");
+    const forged = `${signature.slice(0, -1)}${sameLowByteNonAscii(signature.at(-1) ?? "A")}`;
+
+    expect(forged.length).toBe(signature.length);
+    expect(() => idp.authenticate(`${header}.${payload}.${forged}`)).toThrow(Unauthorized);
+  });
+
+  // ---- C3-2：exp 的 fail-open ----
+
+  it("exp 不是数字时按已过期处理", () => {
+    // 原实现用 Number(claims.exp ?? 0) <= now：Number("x") 是 NaN，
+    // 而 NaN <= n 恒为 false，于是"过期时间说不清"被当成了"没有过期"。
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+    const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now, exp: "x" });
+
+    expect(() => idp.authenticate(token)).toThrow(Unauthorized);
+  });
+
+  it("exp 缺失时按已过期处理", () => {
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+    const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now });
+
+    expect(() => idp.authenticate(token)).toThrow(Unauthorized);
+  });
+
+  it("exp 是 null、布尔、对象或数组时按已过期处理", () => {
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+
+    for (const exp of [null, true, { n: 1 }, [1]]) {
+      const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now, exp });
+      expect(() => idp.authenticate(token), JSON.stringify(exp)).toThrow(Unauthorized);
+    }
+  });
+
+  it("exp 是数字且未到期时正常认证", () => {
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+    const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now, exp: now + 600 });
+
+    expect(idp.authenticate(token).subjectId).toBe("U-1001");
   });
 });

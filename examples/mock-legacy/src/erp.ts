@@ -34,6 +34,12 @@ const CURSOR_ERROR = "游标无效或与本次查询条件不匹配；请去掉 
 const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DAY_MS = 86_400_000;
 
+/**
+ * 游标每段只允许 base64url 字符集（D-13）。
+ * 与令牌同理：签名用 "ascii" 编码，同低字节的非 ASCII 字符会得到相同的签名输入。
+ */
+const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
 interface Order {
   readonly order_id: string;
   readonly order_date: string;
@@ -134,7 +140,8 @@ export class MockErpAdapter {
     this.#cursorKey = options.cursorKey ?? randomBytes(32);
   }
 
-  execute(ctx: ExecutionContext): Record<string, unknown> {
+  // eslint-disable-next-line @typescript-eslint/require-await -- 适配器逻辑与 Python 版一样是同步的；接口强制 Promise（D-11），这里刻意不塞一个假的 await
+  async execute(ctx: ExecutionContext): Promise<Record<string, unknown>> {
     const params = ctx.params;
     this.#checkBusinessRules(params);
 
@@ -248,17 +255,27 @@ export class MockErpAdapter {
     cursor: unknown,
     binding: string,
   ): { order_date: string; order_id: string } | null {
-    const cursorText = optionalText(cursor);
-    if (cursorText === undefined) {
+    if (cursor === undefined || cursor === null) {
       return null;
     }
     try {
+      // 类型检查也放进 try：游标不是字符串时同样只回一句统一的话，
+      // 不然调用方能靠报错区分"类型不对"与"签名/条件不对"。
+      const cursorText = optionalText(cursor);
+      if (cursorText === undefined) {
+        return null;
+      }
       const parts = cursorText.split(".");
       if (parts.length !== 2) {
         throw new Error("bad cursor");
       }
       const body = parts[0] ?? "";
       const signature = parts[1] ?? "";
+      // D-13：先卡字符集再验签。ascii 编码会截掉高位字节，
+      // 同低字节的非 ASCII 字符能拼出一个"签名正确"的变形游标。
+      if (!BASE64URL_SEGMENT.test(body) || !BASE64URL_SEGMENT.test(signature)) {
+        throw new Error("bad charset");
+      }
       // 先验签再解析：未验签的内容一个字节都不信
       if (!signatureMatches(signature, this.#sign(body))) {
         throw new Error("bad signature");

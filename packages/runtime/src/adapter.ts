@@ -67,11 +67,12 @@ export class ExecutionContext {
 export interface Adapter {
   readonly ref: string;
   /**
-   * 返回结果或结果的 Promise。允许同步实现是刻意的：Python 版的适配器都是同步的，
-   * 等价移植不该因为网关用 Promise 做超时就把每个适配器都改成 async。
-   * 注意同步适配器会阻塞事件循环，超时无法抢占——与 Python 的线程"杀不掉"是同一类局限。
+   * 必须返回 Promise（D-11）。不允许同步返回：同步适配器会阻塞事件循环，
+   * 网关的计时器根本来不及触发，超时形同虚设，整个进程的用户一起卡住。
+   * 调用同步驱动（ODBC、同步 SQLite 等）的适配器应把它放进 worker_threads 或子进程，
+   * 并用 async 包一层；同时监听 ctx.signal 以便在被中止时尽快收手（D-02）。
    */
-  execute(ctx: ExecutionContext): Record<string, unknown> | Promise<Record<string, unknown>>;
+  execute(ctx: ExecutionContext): Promise<Record<string, unknown>>;
 }
 
 /** 对应 Python 的 LookupError：契约已注册但执行端缺失。 */

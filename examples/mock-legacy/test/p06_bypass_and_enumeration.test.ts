@@ -87,6 +87,11 @@ describe("test_p06_bypass_and_enumeration.py", () => {
     expect(denials.length).toBeGreaterThan(0); // 越权尝试未被记录，出事后无法追溯
     expect(last?.actorId).toBe("U-1003");
     expect(last?.decision).toBe("deny");
+    // 拒绝的理由必须能区分"没权限/不存在"与"策略拒绝"：
+    // 前者在 _resolve 里就拒了，reason 固定为 capability_unavailable。
+    expect(last?.capabilityId).toBe("crm.customer.update_note");
+    expect(last?.reason).toBe("capability_unavailable");
+    expect(last?.resultStatus).toBe("rejected");
   });
 
   it("test_unpublished_capability_is_invisible_and_uncallable", async () => {

@@ -9,37 +9,38 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import {
-  ERROR_CODES as CONTRACT_ERROR_CODES,
-  Forbidden as ContractForbidden,
-  PorticoError as ContractPorticoError,
-  Unauthorized as ContractUnauthorized,
-} from "@portico/contract";
+import * as contract from "@portico/contract";
 
-import {
-  ERROR_CODES,
-  Forbidden,
-  PorticoError,
-  Unauthorized,
-  UpstreamUnavailable,
-} from "../src/index.ts";
+import * as runtime from "../src/index.ts";
 import { REPO_ROOT } from "./fixtures.ts";
 
+/** runtime 必须逐一重新导出的名字（与 contract/src/errors.ts 的导出清单一致）。 */
+const ERROR_EXPORTS = [
+  "ERROR_CODES",
+  "Forbidden",
+  "IdempotencyConflict",
+  "InvalidContract",
+  "PorticoError",
+  "RateLimited",
+  "Unauthorized",
+  "UpstreamUnavailable",
+  "ValidationError",
+  "VersionConflict",
+] as const;
+
 describe("errors 的跨包一致性", () => {
-  it("runtime 与 contract 导出的是同一个构造器", () => {
-    expect(PorticoError).toBe(ContractPorticoError);
-    expect(Forbidden).toBe(ContractForbidden);
-    expect(Unauthorized).toBe(ContractUnauthorized);
-    expect(ERROR_CODES).toBe(CONTRACT_ERROR_CODES);
+  it.each(ERROR_EXPORTS)("%s 在 runtime 与 contract 里是同一个值", (name) => {
+    // 逐个 toBe：不是"长得一样"，而是同一个对象。用 toEqual 会漏掉"复制了一份"的情况。
+    expect(runtime[name]).toBe(contract[name]);
   });
 
   it("跨包 instanceof 成立", () => {
     // 适配器用 @portico/runtime 的 Forbidden，网关用 @portico/contract 的 PorticoError 捕获
-    const thrownByAdapter = new Forbidden("拒绝");
+    const thrownByAdapter = new runtime.Forbidden("拒绝");
 
-    expect(thrownByAdapter).toBeInstanceOf(ContractPorticoError);
-    expect(thrownByAdapter).toBeInstanceOf(ContractForbidden);
-    expect(thrownByAdapter.code).toBe(CONTRACT_ERROR_CODES.FORBIDDEN);
+    expect(thrownByAdapter).toBeInstanceOf(contract.PorticoError);
+    expect(thrownByAdapter).toBeInstanceOf(contract.Forbidden);
+    expect(thrownByAdapter.code).toBe(contract.ERROR_CODES.FORBIDDEN);
   });
 
   it("runtime/src/errors.ts 里没有类定义", () => {
@@ -51,7 +52,7 @@ describe("errors 的跨包一致性", () => {
   });
 
   it("错误码与 httpStatus 在两个包里一致", () => {
-    expect(new UpstreamUnavailable("x").httpStatus).toBe(503);
-    expect(new ContractUnauthorized("x").httpStatus).toBe(401);
+    expect(new runtime.UpstreamUnavailable("x").httpStatus).toBe(503);
+    expect(new contract.Unauthorized("x").httpStatus).toBe(401);
   });
 });

@@ -107,28 +107,53 @@ function compareCodePoints(left: string, right: string): number {
 
 const NUMERIC_SEGMENT = /^\d+$/;
 
+/** 沿数据往下走一段。父节点是数组时按数值取下标，否则按自有属性取。 */
+function childAt(node: unknown, segment: string): unknown {
+  if (Array.isArray(node)) {
+    const index = NUMERIC_SEGMENT.test(segment) ? Number(segment) : Number.NaN;
+    return Number.isInteger(index) ? node[index] : undefined;
+  }
+  if (node !== null && typeof node === "object" && Object.hasOwn(node, segment)) {
+    return (node as Record<string, unknown>)[segment];
+  }
+  return undefined;
+}
+
 /**
  * 路径排序，对应 Python 的 `sorted(errors, key=lambda e: list(e.path))`：
- *   - 逐段比较；两段都是数字时按数值比（数组下标），否则按码点比；
+ *   - 逐段比较；**父节点是数组**时该段是 int，按数值比；否则是 str，按码点比；
  *   - 前缀相同时段数少的排前面。
+ *
+ * 判断"这一段是不是下标"必须看数据，不能看段本身长得像不像数字：
+ * 对象里的键 "10" 与 "9" 在 Python 里是字符串，按码点 "10" < "9"；
+ * 只有数组下标才是 int，按数值 9 < 10。Ajv 的 instancePath 里两者都是字符串，
+ * 单看段无法区分（C3-4）。
+ *
  * 不能用 localeCompare：它受 locale 影响，`_`、`/`、大小写的顺序也都与码点不同。
  */
-function comparePaths(left: string, right: string): number {
+function comparePaths(left: string, right: string, data: unknown): number {
   const a = pointerSegments(left);
   const b = pointerSegments(right);
   const shared = Math.min(a.length, b.length);
+  let node: unknown = data;
   for (let index = 0; index < shared; index += 1) {
     const x = a[index] ?? "";
     const y = b[index] ?? "";
-    const result =
-      NUMERIC_SEGMENT.test(x) && NUMERIC_SEGMENT.test(y)
-        ? Number(x) - Number(y)
-        : compareCodePoints(x, y);
+    const result = Array.isArray(node) ? compareNumeric(x, y) : compareCodePoints(x, y);
     if (result !== 0) {
       return result;
     }
+    node = childAt(node, x);
   }
   return a.length - b.length;
+}
+
+/** 数组下标按数值比较；万一某段不是数字（不该发生），退回码点比较，保证全序。 */
+function compareNumeric(left: string, right: string): number {
+  if (NUMERIC_SEGMENT.test(left) && NUMERIC_SEGMENT.test(right)) {
+    return Number(left) - Number(right);
+  }
+  return compareCodePoints(left, right);
 }
 
 function deepFreeze<T>(value: T): T {
@@ -345,7 +370,7 @@ export function validateContract(data: RawContract): void {
   const errors = (validate.errors ?? [])
     .filter((error: ErrorObject) => error.keyword !== "if")
     .sort((left: ErrorObject, right: ErrorObject) =>
-      comparePaths(left.instancePath, right.instancePath),
+      comparePaths(left.instancePath, right.instancePath, data),
     );
   const violations = errors.map((error) => ({
     path: toFieldPath(error.instancePath),

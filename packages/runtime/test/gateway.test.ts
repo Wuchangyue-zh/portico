@@ -56,23 +56,32 @@ class RecordingSlowAdapter implements Adapter {
 }
 
 describe("gateway 的调用顺序", () => {
-  it("先鉴权再校验入参：无权限时不泄露 schema 细节", () => {
-    // 反过来做（先 validateInput）会让没有权限的调用方拿到字段级报错，
-    // 等于把能力契约的结构泄露给不该看见它的人。
+  it("先鉴权再校验入参：有权限但越权时拿到的是 Forbidden，不是 schema 报错", () => {
+    // C3-3：原来的用例用的是实习生（连能力都发现不了），Forbidden 来自"发现即鉴权"，
+    // 根本没走到 policy，所以这条测试是空转的。这里换成 U-1001：
+    //   - region: "north-china" → policy 判定为显式越权
+    //   - page_size: "x"        → schema 校验一定失败
+    // 期望 Forbidden 而不是 ValidationError。把顺序调反，这条测试就会失败。
     const directory = makeDirectory();
     const idp = makeIdp(directory);
-    const intern = actorFor(idp, "U-1003");
+    const south = actorFor(idp, "U-1001");
 
     const registry = new CapabilityRegistry();
     registry.registerAll(
-      [loadContract(join(EXAMPLES, "erp.order.search.json")), loadContract(join(EXAMPLES, "crm.customer.update_note.json"))],
+      [
+        loadContract(join(EXAMPLES, "erp.order.search.json")),
+        loadContract(join(EXAMPLES, "crm.customer.update_note.json")),
+      ],
       { publish: true },
     );
     const gateway = new LocalGateway(registry, new AdapterRegistry(), new Auditor());
 
-    // 入参也不合法，但期望的失败原因是权限，不是 schema
     return expect(
-      gateway.invoke(intern, "crm.customer.update_note", { customer_id: 42 }),
+      gateway.invoke(south, "erp.order.search", {
+        ...NOV_RANGE,
+        region: "north-china",
+        page_size: "x",
+      }),
     ).rejects.toBeInstanceOf(Forbidden);
   });
 
@@ -142,5 +151,93 @@ describe("D-02 超时中止", () => {
     expect(last?.resultStatus).toBe("failed");
     expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
     expect(last?.traceId).toMatch(/^trc_[0-9a-f]{16}$/);
+  });
+});
+
+describe("D-11 强制 async 与耗时复核", () => {
+  /** 同步忙等：会阻塞事件循环，网关的计时器根本来不及触发。 */
+  class BusyWaitAdapter implements Adapter {
+    readonly ref = ERP_REF;
+
+    // eslint-disable-next-line @typescript-eslint/require-await -- 这条用例要的正是"没有 await 的同步忙等"
+    async execute(): Promise<Record<string, unknown>> {
+      const deadline = performance.now() + 150;
+      let sink = 0;
+      while (performance.now() < deadline) {
+        sink += 1;
+      }
+      // 让 sink 被读到，避免被优化掉，同时满足未使用变量的检查
+      if (sink < 0) {
+        throw new Error("不可达");
+      }
+      return { rows: [] };
+    }
+  }
+
+  it("D-11 适配器同步忙等超过 timeout 时，调用方仍拿到 UpstreamUnavailable", async () => {
+    // 旧实现在这种情况下会把结果标成 succeeded：计时器被事件循环阻塞，没能触发。
+    // 现在网关在 await 之后再复核一次耗时。
+    const directory = makeDirectory();
+    const idp = makeIdp(directory);
+    const actor = actorFor(idp, "U-1001");
+
+    const registry = new CapabilityRegistry();
+    registry.register(erpContractWithTimeout(100));
+    const adapters = new AdapterRegistry();
+    adapters.register(new BusyWaitAdapter());
+    const gateway = new LocalGateway(registry, adapters, new Auditor());
+
+    await expect(gateway.invoke(actor, "erp.order.search", NOV_RANGE)).rejects.toBeInstanceOf(
+      UpstreamUnavailable,
+    );
+
+    const last = gateway.auditor.events.at(-1);
+    expect(last?.resultStatus).toBe("failed");
+    expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
+  });
+
+  /** 超时之后才失败的适配器：迟到的 rejection 不能变成未处理拒绝。 */
+  class LateRejectAdapter implements Adapter {
+    readonly ref = ERP_REF;
+
+    async execute(): Promise<Record<string, unknown>> {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 300);
+      });
+      throw new Error("适配器在超时之后才失败");
+    }
+  }
+
+  it("D-11 超时之后才 reject 不产生 unhandledRejection", async () => {
+    const rejections: unknown[] = [];
+    const listener = (reason: unknown): void => {
+      rejections.push(reason);
+    };
+    process.on("unhandledRejection", listener);
+
+    try {
+      const directory = makeDirectory();
+      const idp = makeIdp(directory);
+      const actor = actorFor(idp, "U-1001");
+
+      const registry = new CapabilityRegistry();
+      registry.register(erpContractWithTimeout(100));
+      const adapters = new AdapterRegistry();
+      adapters.register(new LateRejectAdapter());
+      const gateway = new LocalGateway(registry, adapters, new Auditor());
+
+      await expect(gateway.invoke(actor, "erp.order.search", NOV_RANGE)).rejects.toBeInstanceOf(
+        UpstreamUnavailable,
+      );
+
+      // 等到迟到的 rejection 真的发生
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 400);
+      });
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+
+    expect(rejections).toEqual([]);
   });
 });

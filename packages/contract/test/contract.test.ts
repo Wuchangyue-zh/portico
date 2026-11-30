@@ -336,6 +336,83 @@ describe("test_contract.py", () => {
     expect(violations.map((violation) => violation.path)).toEqual(["examples/9", "examples/10"]);
   });
 
+  it("C3-4 纯数字的对象键名按码点排序（父节点是对象，不是数组）", () => {
+    // 关键区别：Python 的 e.path 里，数组下标是 int（按数值比），对象键是 str（按码点比）。
+    // 只看段本身是不是数字，会把对象键 "9"、"10" 也当成下标，得出相反的次序。
+    // 期望值由本机 jsonschema 生成：对象键 "10" < "9"（'1' < '9'）。
+    const data = base();
+    const properties = asObject(asObject(data["output_schema"])["properties"]);
+    properties["9"] = { type: "array", description: "缺 items" };
+    properties["10"] = { type: "array", description: "缺 items" };
+
+    let thrown: unknown;
+    try {
+      validateContract(data);
+    } catch (error) {
+      thrown = error;
+    }
+
+    const violations = (thrown as InvalidContract).details["violations"] as { path: string }[];
+    expect(violations.map((violation) => violation.path)).toEqual([
+      "output_schema/properties/10",
+      "output_schema/properties/9",
+    ]);
+  });
+
+  it("C3-4 字面键名 a~1b 反转义后仍是 a~1b（必须先 ~1 再 ~0）", () => {
+    // 数据里的键名 "a~1b" 在 JSON Pointer 里是 "a~01b"。若先还原 ~0 再还原 ~1，
+    // "a~01b" 会变成 "a/b"，两个不同的字段就撞到一起了。
+    const data = base();
+    const properties = asObject(asObject(data["output_schema"])["properties"]);
+    properties["a/b"] = { type: "array", description: "缺 items" };
+    properties["a~1b"] = { type: "array", description: "缺 items" };
+
+    let thrown: unknown;
+    try {
+      validateContract(data);
+    } catch (error) {
+      thrown = error;
+    }
+
+    const violations = (thrown as InvalidContract).details["violations"] as { path: string }[];
+    expect(violations.map((violation) => violation.path)).toEqual([
+      "output_schema/properties/a/b",
+      "output_schema/properties/a~1b",
+    ]);
+  });
+
+  it("结构守卫：契约 schema 不得出现 anyOf / oneOf / not", () => {
+    // validateContract 里只过滤了 Ajv 的 if 附带错误，前提是整份 schema 没有
+    // anyOf / oneOf / not —— 这几类关键字（以及 dependentSchemas 之外的一些组合）
+    // 会让 Ajv 产生与 jsonschema 不同数量的错误。schema 一旦引入它们，
+    // D-10 的"违规数量等价"就不成立了，必须重新核对，所以这里硬性拦住。
+    const schema: unknown = JSON.parse(
+      readFileSync(join(REPO_ROOT, "specs", "capability.schema.json"), "utf8"),
+    );
+    const hits: string[] = [];
+
+    const walk = (node: unknown, at: string): void => {
+      if (Array.isArray(node)) {
+        node.forEach((item, index) => {
+          walk(item, `${at}[${String(index)}]`);
+        });
+        return;
+      }
+      if (node === null || typeof node !== "object") {
+        return;
+      }
+      for (const [key, value] of Object.entries(node)) {
+        if (key === "anyOf" || key === "oneOf" || key === "not") {
+          hits.push(`${at}/${key}`);
+        }
+        walk(value, `${at}/${key}`);
+      }
+    };
+
+    walk(schema, "$");
+    expect(hits).toEqual([]);
+  });
+
   it("test_error_message_points_at_the_field", () => {
     // 报错必须指到具体字段，否则契约评审会变成猜谜。
     const data = base();

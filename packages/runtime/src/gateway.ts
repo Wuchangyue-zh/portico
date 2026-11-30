@@ -285,20 +285,35 @@ export class LocalGateway implements GatewayPort {
     timeoutMs: number,
     controller: AbortController,
   ): Promise<Readonly<Record<string, unknown>>> {
+    const startedAt = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const timeoutError = (): UpstreamUnavailable =>
+      new UpstreamUnavailable(`适配器执行超过 ${String(timeoutMs)}ms 上限`, {
+        details: { trace_id: context.traceId },
+      });
 
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        const error = new UpstreamUnavailable(`适配器执行超过 ${String(timeoutMs)}ms 上限`, {
-          details: { trace_id: context.traceId },
-        });
+        const error = timeoutError();
         controller.abort(error);
         reject(error);
       }, timeoutMs);
     });
 
     try {
-      return await Promise.race([adapter.execute(context), timeout]);
+      const payload = await Promise.race([adapter.execute(context), timeout]);
+
+      // D-11：await 之后再复核一次耗时。同步忙等（或 worker 之外的重计算）会把
+      // 事件循环占满，计时器根本没机会触发，Promise.race 会被那个"准时"的结果赢下。
+      // 不补这一刀，一次超时的调用会被标成 succeeded——比"晚到"危险得多。
+      if (performance.now() - startedAt > timeoutMs) {
+        const error = timeoutError();
+        controller.abort(error);
+        throw error;
+      }
+
+      return payload;
     } finally {
       clearTimeout(timer);
     }
@@ -331,7 +346,8 @@ export class LocalGateway implements GatewayPort {
 
 function resourceIdOf(params: Readonly<Record<string, unknown>>): string | null {
   for (const key of ["customer_id", "order_id", "region"]) {
-    if (key in params) {
+    // Object.hasOwn：in 会命中原型链，把不属于这次调用的值记进审计
+    if (Object.hasOwn(params, key)) {
       return String(params[key]);
     }
   }

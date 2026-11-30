@@ -50,6 +50,20 @@ function deny(reason: string): PolicyDecision {
   return new PolicyDecision({ allowed: false, reason });
 }
 
+/**
+ * 把调用方给的维度值归一成集合。只接受 string 与 string[]；
+ * 其它类型返回 null，由调用方按 fail-closed 拒绝（D-15）。
+ */
+function toValueSet(value: unknown): Set<string> | null {
+  if (typeof value === "string") {
+    return new Set([value]);
+  }
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+    return new Set(value);
+  }
+  return null;
+}
+
 /** 默认拒绝。任何一条不满足即拒绝，不做"部分放行"。 */
 export function authorize(
   actor: Actor,
@@ -83,19 +97,21 @@ export function authorize(
 
       dataScope[dimension] = allowedValues;
 
-      if (!(dimension in params)) {
-        // 未指定则按主体范围限定，由适配器按集合过滤
+      if (!Object.hasOwn(params, dimension)) {
+        // 未指定则按主体范围限定，由适配器按集合过滤。
+        // 用 Object.hasOwn 而不是 in：in 会命中原型链，等于替调用方编造参数。
         continue;
       }
 
       const requested = params[dimension];
-      const requestedSet = new Set<string>(
-        typeof requested === "string"
-          ? [requested]
-          : Array.isArray(requested)
-            ? requested.map((value) => String(value))
-            : [String(requested)],
-      );
+      const requestedSet = toValueSet(requested);
+      if (requestedSet === null) {
+        // D-15：policy 跑在入参校验之前，看到的是模型原样给的参数。
+        // 用 String() 强转的话，{toString: () => "south-china"} 这种对象就能命中授权值。
+        return deny(
+          `数据维度 '${dimension}' 的取值必须是字符串或字符串数组，按 fail-closed 拒绝`,
+        );
+      }
 
       const outside = sortedList(requestedSet).filter((value) => !allowedValues.has(value));
       if (outside.length > 0) {

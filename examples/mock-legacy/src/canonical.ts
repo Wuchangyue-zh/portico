@@ -2,30 +2,81 @@
  * 规范化 JSON：递归排序键之后序列化。
  *
  * 对应 Python 的 `json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`。
- * JS 的 JSON.stringify 不排序键，直接用它做摘要会让"键顺序不同、语义相同"的两份参数
- * 得到不同指纹/游标绑定——翻页游标会莫名失效，幂等键会误判冲突。
- * 分隔符与 ensure_ascii 两边一致：JSON.stringify 默认就是紧凑分隔符，且不转义非 ASCII。
+ * 这份序列化的结果会进翻页游标的绑定摘要和写入幂等的参数指纹，所以
+ * "语义相同 ⇒ 字节相同"与"语义不同 ⇒ 字节不同"都必须成立。
+ *
+ * 为什么手写序列化而不是 `JSON.stringify(排序后的对象)`：
+ *   1. `JSON.stringify` 按 ECMAScript 的属性顺序输出，整数形式的键（"9"、"10"）
+ *      会被强制按数值升序排在最前，覆盖掉我们排好的顺序；Python 的 sort_keys
+ *      把这些键当字符串按码点排（"10" < "9"），两边会不一致。
+ *   2. 普通对象上 `obj["__proto__"] = v` 会走 setter 改掉原型，这个键随后从输出里消失，
+ *      不同的请求会得到同一个指纹。
+ * 手写输出对键的顺序有完全控制权，两个问题一起解决。
+ *
+ * 已知局限：JS 的 JSON.parse 区分不了 `1` 与 `1.0`，而 Python 的 json.dumps 会输出
+ * `1.0`。入参里出现"整数值的浮点数"时，两边的摘要会不同；当前契约的参数里没有这种值。
  */
 import { createHash } from "node:crypto";
 
-function sortKeysRecursively(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortKeysRecursively);
-  }
-  if (value !== null && typeof value === "object") {
-    const source = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(source).sort()) {
-      sorted[key] = sortKeysRecursively(source[key]);
+/**
+ * 按 Unicode 码点比较字符串。
+ *
+ * 不能直接用 `<` 或 Array#sort 的默认比较：它们比的是 UTF-16 码元，遇到星平面字符
+ * （例如 emoji）时顺序会与 Python 的 str 比较相反。
+ */
+function compareCodePoints(left: string, right: string): number {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const x = a[index]?.codePointAt(0) ?? 0;
+    const y = b[index]?.codePointAt(0) ?? 0;
+    if (x !== y) {
+      return x < y ? -1 : 1;
     }
-    return sorted;
   }
-  return value;
+  return a.length - b.length;
+}
+
+/** Python 的 sort_keys 把所有键当字符串按码点排，不因为键长得像数字就按数值排。 */
+function sortedKeys(value: Record<string, unknown>): string[] {
+  return Object.keys(value).sort(compareCodePoints);
+}
+
+function serialize(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+
+  switch (typeof value) {
+    case "string":
+      return JSON.stringify(value);
+    case "number":
+      // NaN / Infinity 在 JSON 里没有表示，Python 会写 NaN（非法 JSON），
+      // JSON.stringify 写 null。两边都不该出现在业务参数里，按 JSON 的标准做法写 null。
+      return Number.isFinite(value) ? JSON.stringify(value) : "null";
+    case "boolean":
+      return value ? "true" : "false";
+    case "object": {
+      if (Array.isArray(value)) {
+        return `[${value.map((item: unknown) => serialize(item)).join(",")}]`;
+      }
+      const record = value as Record<string, unknown>;
+      const fields = sortedKeys(record).map(
+        (key) => `${JSON.stringify(key)}:${serialize(record[key])}`,
+      );
+      return `{${fields.join(",")}}`;
+    }
+    default:
+      // undefined / function / symbol / bigint：JSON 与其说没有表示，不如说不该出现在
+      // 参与摘要的数据里。静默丢弃会让不同请求得到同一个指纹，所以直接报错。
+      throw new TypeError(`无法规范化序列化的值：${typeof value}`);
+  }
 }
 
 /** 规范化 JSON 字符串。 */
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortKeysRecursively(value));
+  return serialize(value);
 }
 
 /** 规范化 JSON 的 sha256 十六进制摘要。 */

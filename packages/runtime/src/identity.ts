@@ -20,6 +20,15 @@ export type Secret = string | Uint8Array;
 
 const EMPTY_SCOPE: ReadonlySet<string> = new Set<string>();
 
+/**
+ * 令牌每一段只允许 base64url 字符集。
+ *
+ * 这不是洁癖：Node 的 `"ascii"` 编码只保留低字节，把 'A' 换成 'Ł'（U+0141，低字节 0x41）
+ * 后签名输入字节完全相同，签名照样通过——同一个令牌因此可以有无数种写法，
+ * 令牌就不再是不透明的了（D-13）。验签之前先把这条堵死。
+ */
+const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
 function base64url(raw: Uint8Array | string): string {
   // Buffer 的 base64url 本身不带填充，与 Python 版 rstrip("=") 的结果一致。
   return Buffer.from(raw).toString("base64url");
@@ -247,9 +256,17 @@ export class IdentityProvider {
       throw new Unauthorized("令牌格式非法");
     }
 
-    const headerB64 = parts[0] ?? "";
-    const payloadB64 = parts[1] ?? "";
-    const signature = parts[2] ?? "";
+    const [headerB64 = "", payloadB64 = "", signature = ""] = parts;
+
+    // D-13：先卡字符集，再验签。否则非 ASCII 字符会因 ascii 编码截断而"同一个签名"。
+    if (
+      !BASE64URL_SEGMENT.test(headerB64) ||
+      !BASE64URL_SEGMENT.test(payloadB64) ||
+      !BASE64URL_SEGMENT.test(signature)
+    ) {
+      throw new Unauthorized("令牌格式非法");
+    }
+
     const expected = Buffer.from(this.#sign(`${headerB64}.${payloadB64}`), "utf8");
     const provided = Buffer.from(signature, "utf8");
 
@@ -266,12 +283,15 @@ export class IdentityProvider {
       throw new Unauthorized("令牌载荷无法解析", { cause });
     }
 
-    if (typeof payload !== "object" || payload === null || !("sub" in payload)) {
+    if (typeof payload !== "object" || payload === null || !Object.hasOwn(payload, "sub")) {
       throw new Unauthorized("令牌缺少主体标识");
     }
 
     const claims = payload as Record<string, unknown>;
-    if (Number(claims["exp"] ?? 0) <= epochSeconds()) {
+    const exp = claims["exp"];
+    // 过期时间说不清就按已过期处理。原写法 `Number(exp ?? 0) <= now` 里
+    // Number("x") 是 NaN，而 NaN <= n 恒为 false —— "说不清"会被当成"没过期"。
+    if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= epochSeconds()) {
       throw new Unauthorized("令牌已过期");
     }
 

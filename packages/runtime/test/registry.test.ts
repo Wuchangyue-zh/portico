@@ -64,6 +64,28 @@ describe("registry 的注册期检查", () => {
     }).toThrow(InvalidContract);
   });
 
+  it("D-12 input_schema 含未知关键字时注册被拒（维持 Ajv strict）", () => {
+    // Python 会接受这份契约，然后在该能力第一次被调用时抛 500。
+    // TS 选择在发布期就拒绝：契约 schema 允许任意键，Ajv strict 不允许未知关键字。
+    // 这条测试锁住"维持严格"这个决定，防止有人为了让契约"更宽容"而关掉 strict。
+    const raw = loadContract(join(EXAMPLES, "erp.order.search.json")).raw;
+    const withUnknownKeyword = new CapabilityContract({
+      ...raw,
+      status: "published",
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: [],
+        properties: { region: { type: "string", "x-unit": "code" } },
+      },
+    });
+    const registry = new CapabilityRegistry();
+
+    expect(() => {
+      registry.register(withUnknownKeyword);
+    }).toThrow(InvalidContract);
+  });
+
   it("latest 按版本元组取最高版本，不按字符串", () => {
     // "1.10.0" 在字符串序里小于 "1.2.0"，按字符串取 latest 会退回旧版本。
     const registry = new CapabilityRegistry();

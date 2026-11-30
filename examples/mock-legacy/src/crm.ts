@@ -54,7 +54,8 @@ export class MockCrmAdapter {
     this.#customers.set("C-1003", new Customer("C-1003", "海外贸易", "U-1001", 5));
   }
 
-  execute(ctx: ExecutionContext): Record<string, unknown> {
+  // eslint-disable-next-line @typescript-eslint/require-await -- 适配器逻辑与 Python 版一样是同步的；接口强制 Promise（D-11），这里刻意不塞一个假的 await
+  async execute(ctx: ExecutionContext): Promise<Record<string, unknown>> {
     const params = { ...ctx.params };
 
     const key = ctx.idempotencyKey;
