@@ -292,6 +292,50 @@ describe("test_contract.py", () => {
     expect(violations.map((violation) => violation.path)).toEqual(["<root>", "<root>"]);
   });
 
+  it("D-10 路径逐段反转义：JSON Pointer 的 ~1、~0 还原成 / 与 ~", () => {
+    // 键名里带 "/" 或 "~" 时，Ajv 给出的是 "note~1id"、"note~0id"。不反转义的话，
+    // 报错指不到真正的字段，契约评审只能靠猜。
+    const data = base();
+    const properties = asObject(asObject(data["output_schema"])["properties"]);
+    properties["note/id"] = { type: "array", description: "缺少 items" };
+    properties["note~id"] = { type: "string" };
+
+    let thrown: unknown;
+    try {
+      validateContract(data);
+    } catch (error) {
+      thrown = error;
+    }
+
+    const violations = (thrown as InvalidContract).details["violations"] as { path: string }[];
+    const paths = violations.map((violation) => violation.path);
+    expect(paths).toContain("output_schema/properties/note/id");
+    expect(paths).toContain("output_schema/properties/note~id");
+  });
+
+  it("D-10 数字段按数值排序：examples/9 排在 examples/10 前面", () => {
+    // 按字符串排的话 "examples/10" 会排在 "examples/9" 之前。Python 的
+    // sorted(iter_errors, key=lambda e: list(e.path)) 里数组下标是 int，所以 9 在前。
+    const data = base();
+    data["examples"] = Array.from({ length: 12 }, (_, index) => ({
+      name: `case-${String(index)}`,
+      input: {},
+    }));
+    const examples = data["examples"] as JsonObject[];
+    delete examples[9]?.["name"];
+    delete examples[10]?.["name"];
+
+    let thrown: unknown;
+    try {
+      validateContract(data);
+    } catch (error) {
+      thrown = error;
+    }
+
+    const violations = (thrown as InvalidContract).details["violations"] as { path: string }[];
+    expect(violations.map((violation) => violation.path)).toEqual(["examples/9", "examples/10"]);
+  });
+
   it("test_error_message_points_at_the_field", () => {
     // 报错必须指到具体字段，否则契约评审会变成猜谜。
     const data = base();
