@@ -13,6 +13,7 @@ import { CapabilityContract, loadContract } from "@portico/contract";
 import {
   AdapterRegistry,
   Auditor,
+  memoryEvents,
   ExecutionContext,
   Forbidden,
   LocalGateway,
@@ -87,7 +88,7 @@ describe("gateway 的调用顺序", () => {
 
     expect(error).toBeInstanceOf(Forbidden);
     // 证据要落在"是 policy 拒的"：审计 reason 必须是越权说明，而不是 schema 报错
-    const last = gateway.auditor.events.at(-1);
+    const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.reason).toContain("超出授权范围");
     expect(last?.resultStatus).toBe("rejected");
   });
@@ -106,9 +107,11 @@ describe("gateway 的调用顺序", () => {
     return expect(gateway.invoke(actor, "erp.order.search", NOV_RANGE))
       .rejects.toBeInstanceOf(UpstreamUnavailable)
       .then(() => {
-        const last = gateway.auditor.events.at(-1);
+        const last = memoryEvents(gateway.auditor).at(-1);
         expect(last?.decision).toBe("deny");
-        expect(last?.resultStatus).toBe("error");
+        // 翻转自 "error"：设计 §4 的 audit_events.result_status 只有
+        // pending/succeeded/failed/rejected 四个取值，"error" 不在其中。
+        expect(last?.resultStatus).toBe("failed");
         expect(last?.reason).toContain("未找到适配器");
       });
   });
@@ -153,7 +156,7 @@ describe("D-02 超时中止", () => {
       UpstreamUnavailable,
     );
 
-    const last = gateway.auditor.events.at(-1);
+    const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.decision).toBe("allow");
     expect(last?.resultStatus).toBe("failed");
     expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
@@ -198,7 +201,7 @@ describe("D-11 强制 async 与耗时复核", () => {
       UpstreamUnavailable,
     );
 
-    const last = gateway.auditor.events.at(-1);
+    const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.resultStatus).toBe("failed");
     expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
   });

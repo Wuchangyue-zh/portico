@@ -1,0 +1,145 @@
+/**
+ * 幂等记录的接口与内存实现。
+ *
+ * 为什么由网关统一做（设计 §2 P2）：原来的幂等流水在适配器里，只按幂等键存，
+ * 而且重放检查发生在归属校验之前——别人拿到同一个键和同样的参数，就能拿到
+ * 首次调用的结果。改到网关之后：
+ *   - 键是 `org + sub + capability + key`，天然按调用人隔离；
+ *   - 重放发生在鉴权与入参校验**之后**，权限被撤销后原来的键不能再重放出结果。
+ *
+ * 三种状态（设计 §5）：
+ *   - `in_progress`：已占位，正在执行。租约到期视为 uncertain；
+ *   - `succeeded`：执行完成，`response` 里有可重放的结果；
+ *   - `uncertain`：超时或未知异常，**不再重新执行**，重放返回 UPSTREAM_UNAVAILABLE。
+ *
+ * 占位必须是原子的（设计 P5）：接口的 `claim` 语义是"要么我拿到，要么告诉我
+ * 已有记录"。内存实现用单线程 Map 天然原子；Postgres 实现用
+ * `INSERT … ON CONFLICT DO NOTHING RETURNING`。
+ */
+
+export type IdempotencyState = "in_progress" | "succeeded" | "uncertain";
+
+/** 幂等记录的主键：按调用人隔离。 */
+export interface IdempotencyScope {
+  readonly orgId: string;
+  readonly actorId: string;
+  readonly capabilityId: string;
+  readonly idempotencyKey: string;
+}
+
+export interface IdempotencyRecord {
+  readonly scope: IdempotencyScope;
+  /** canonicalDigest(effective_params)。同一键配不同参数必须拒绝。 */
+  readonly requestDigest: string;
+  readonly state: IdempotencyState;
+  /** 只在 succeeded 时非空。restricted 数据不缓存，这里也是 null。 */
+  readonly response: unknown;
+  readonly traceId: string;
+  readonly createdAt: Date;
+  readonly lockedUntil: Date;
+  readonly expiresAt: Date;
+}
+
+export interface ClaimInput {
+  readonly scope: IdempotencyScope;
+  readonly requestDigest: string;
+  readonly traceId: string;
+  /** 执行租约：超过这个时间还没收尾，就按 uncertain 处理。 */
+  readonly leaseMs: number;
+  /** 保留期，默认 24 小时（设计 §10 第 4 条）。 */
+  readonly ttlMs: number;
+  readonly now?: Date;
+}
+
+export type ClaimResult =
+  | { readonly kind: "claimed"; readonly record: IdempotencyRecord }
+  | { readonly kind: "existing"; readonly record: IdempotencyRecord };
+
+/**
+ * 幂等记录的存储。所有方法都可能抛错——网关按 fail-closed 处理：
+ * 占位失败就不要执行适配器。
+ */
+export interface IdempotencyStore {
+  /** 原子占位。已有记录时返回它，不覆盖。 */
+  claim(input: ClaimInput): Promise<ClaimResult>;
+  /** 执行成功：置 succeeded 并保存可重放的响应。 */
+  complete(scope: IdempotencyScope, response: unknown): Promise<void>;
+  /** 明确的业务失败：删除占位，允许同一个键重试。 */
+  release(scope: IdempotencyScope): Promise<void>;
+  /** 超时或未知异常：置 uncertain，之后不再重新执行。 */
+  markUncertain(scope: IdempotencyScope): Promise<void>;
+  get(scope: IdempotencyScope): Promise<IdempotencyRecord | null>;
+}
+
+function scopeKey(scope: IdempotencyScope): string {
+  // 用不可打印字符分隔，避免 ID 内容影响合成键（与 registry 的做法一致）
+  return [scope.orgId, scope.actorId, scope.capabilityId, scope.idempotencyKey].join("\u0000");
+}
+
+/** 内存实现：单进程、单线程，够单元测试与单机演示用（P5 的跨进程问题仍在）。 */
+export class MemoryIdempotencyStore implements IdempotencyStore {
+  readonly #records = new Map<string, IdempotencyRecord>();
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async claim(input: ClaimInput): Promise<ClaimResult> {
+    const now = input.now ?? new Date();
+    const key = scopeKey(input.scope);
+    const existing = this.#records.get(key);
+    if (existing !== undefined) {
+      return { kind: "existing", record: existing };
+    }
+
+    const record: IdempotencyRecord = {
+      scope: input.scope,
+      requestDigest: input.requestDigest,
+      state: "in_progress",
+      response: null,
+      traceId: input.traceId,
+      createdAt: now,
+      lockedUntil: new Date(now.getTime() + input.leaseMs),
+      expiresAt: new Date(now.getTime() + input.ttlMs),
+    };
+    this.#records.set(key, record);
+    return { kind: "claimed", record };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async complete(scope: IdempotencyScope, response: unknown): Promise<void> {
+    const key = scopeKey(scope);
+    const existing = this.#records.get(key);
+    if (existing === undefined) {
+      throw new Error(`幂等记录不存在，无法完成：${scope.capabilityId}`);
+    }
+    this.#records.set(key, { ...existing, state: "succeeded", response });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async release(scope: IdempotencyScope): Promise<void> {
+    this.#records.delete(scopeKey(scope));
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async markUncertain(scope: IdempotencyScope): Promise<void> {
+    const key = scopeKey(scope);
+    const existing = this.#records.get(key);
+    if (existing === undefined) {
+      return;
+    }
+    this.#records.set(key, { ...existing, state: "uncertain", response: null });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {
+    return this.#records.get(scopeKey(scope)) ?? null;
+  }
+}
+
+/**
+ * 判断一条 in_progress 记录是否已过租约。
+ *
+ * 过租约意味着"执行者可能已经写完但没来得及收尾"——按 uncertain 处理，
+ * 绝不能重新执行（P6）。
+ */
+export function leaseExpired(record: IdempotencyRecord, now: Date = new Date()): boolean {
+  return record.state === "in_progress" && record.lockedUntil.getTime() <= now.getTime();
+}

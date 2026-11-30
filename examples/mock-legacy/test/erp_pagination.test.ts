@@ -21,6 +21,7 @@ import {
   ExecutionContext,
   LocalGateway,
   ValidationError,
+  memoryEvents,
 } from "@portico/runtime";
 import type { Actor, InvocationResult } from "@portico/runtime";
 
@@ -250,7 +251,7 @@ describe("test_erp_pagination.py", () => {
     // 一旦变成 CURSOR_ERROR，说明游标已经穿过 schema 到了适配器，那条防线就漏了。
     const { gateway, actorSouth, erp } = makeWorld();
     const before = erp.upstreamCalls;
-    const auditBefore = gateway.auditor.events.length;
+    const auditBefore = memoryEvents(gateway.auditor).length;
 
     const error = await gateway
       .invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, cursor: "not a cursor!" })
@@ -261,7 +262,7 @@ describe("test_erp_pagination.py", () => {
     expect(erp.upstreamCalls).toBe(before);
     // 入参校验失败发生在适配器之前，也不会有"执行失败"的审计（Python 同样如此，
     // 属已知缺口，见迁移计划 §11 的"与 Python 相同的已知缺口"②）
-    expect(gateway.auditor.events.length).toBe(auditBefore);
+    expect(memoryEvents(gateway.auditor).length).toBe(auditBefore);
   });
 
   it("test_rejected_cursor_is_audited", async () => {
@@ -276,7 +277,7 @@ describe("test_erp_pagination.py", () => {
       gateway.invoke(actorNorth, "erp.order.search", { ...NOV_RANGE, page_size: 5, cursor }),
     ).rejects.toBeInstanceOf(ValidationError);
 
-    const last = gateway.auditor.events.at(-1);
+    const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.actorId).toBe(actorNorth.subjectId);
     expect(last?.capabilityId).toBe("erp.order.search");
     expect(last?.resultStatus).toBe("failed");

@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   Forbidden,
+  memoryEvents,
   IdempotencyConflict,
   ValidationError,
   VersionConflict,
@@ -36,7 +37,7 @@ describe("test_write_semantics.py", () => {
     expect(result.result["new_version"]).toBe(4);
     expect(crm.noteCount("C-1001")).toBe(1);
 
-    const writes = gateway.auditor.events.filter(
+    const writes = memoryEvents(gateway.auditor).filter(
       (event) => event.capabilityId === "crm.customer.update_note",
     );
     const last = writes[writes.length - 1];

@@ -16,6 +16,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   Forbidden,
+  memoryEvents,
   GroupPolicy,
   PorticoMcpApp,
   ValidationError,
@@ -27,6 +28,7 @@ import {
 
 import { createDemoApp } from "../src/mcp-demo.ts";
 import type { CapabilityContract } from "@portico/contract";
+import type { AuditSink } from "@portico/runtime";
 
 import { NOV_RANGE, REPO_ROOT, makeWorld } from "./fixtures.ts";
 
@@ -295,8 +297,8 @@ describe("D-17 工具调用经网关", () => {
     await app.call(actor, "erp.order.search", NOV_RANGE);
 
     // 直连适配器不会有审计；有审计就说明走的是 LocalGateway
-    const auditor = (app.gateway as unknown as { auditor: { events: unknown[] } }).auditor;
-    expect(auditor.events.length).toBeGreaterThan(0);
+    const auditor = (app.gateway as unknown as { auditor: AuditSink }).auditor;
+    expect(memoryEvents(auditor).length).toBeGreaterThan(0);
   });
 
   it("无权限时网关的拒绝理由仍然是隐藏消息（不泄露目录）", async () => {
