@@ -20,6 +20,7 @@ import type { AuditDecision, AuditResultStatus, AuditSink } from "./audit.ts";
 import { MemoryAuditSink, retentionDeadline } from "./audit.ts";
 import { canonicalDigest } from "./canonical.ts";
 import {
+  AuditUnavailable,
   Forbidden,
   IdempotencyConflict,
   PorticoError,
@@ -124,22 +125,41 @@ export interface GatewayPort {
  *
  * 只依赖 `AuditSink` 与 `IdempotencyStore` 两个接口：换 Postgres 实现不用改这里。
  */
+export interface LocalGatewayOptions {
+  /**
+   * 结构化日志（一行一个 JSON）。审计写失败、幂等收尾被拒这类"被吞掉的错误"
+   * 没有别的出口，只能记在这里——否则运维完全看不到。
+   */
+  readonly logger?: (line: string) => void;
+}
+
 export class LocalGateway implements GatewayPort {
   readonly auditor: AuditSink;
   readonly idempotencyStore: IdempotencyStore;
   readonly #registry: CapabilityRegistry;
   readonly #adapters: AdapterRegistry;
+  readonly #logger: (line: string) => void;
 
   constructor(
     registry: CapabilityRegistry,
     adapters: AdapterRegistry,
     auditor: AuditSink = new MemoryAuditSink(),
     idempotencyStore: IdempotencyStore = new MemoryIdempotencyStore(),
+    options: LocalGatewayOptions = {},
   ) {
     this.#registry = registry;
     this.#adapters = adapters;
     this.auditor = auditor;
     this.idempotencyStore = idempotencyStore;
+    this.#logger = options.logger ?? ((): void => { /* 默认不输出 */ });
+  }
+
+  #log(event: string, reason: string, traceId: string, extra: Record<string, unknown> = {}): void {
+    try {
+      this.#logger(JSON.stringify({ event, reason, trace: traceId, ...extra }));
+    } catch {
+      // 日志不能拖垮请求
+    }
   }
 
   // ---- 发现 ----
@@ -345,8 +365,16 @@ export class LocalGateway implements GatewayPort {
         "attempt",
       );
     } catch (cause) {
-      await this.idempotencyStore.release(scope);
-      throw new UpstreamUnavailable("审计写入失败，未执行能力", { cause });
+      // 撤销占位；匹配不上只记日志（记录已经被别人接管，不能动）
+      await this.#releaseBestEffort(scope, traceId, contract.capabilityId);
+      this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
+        capability: contract.capabilityId,
+        phase: "attempt",
+      });
+      throw new AuditUnavailable("审计写入失败，未执行能力；请稍后用同一个幂等键重试", {
+        details: { executed: false, retry_with_same_key: true, trace_id: traceId },
+        cause,
+      });
     }
 
     let payload: Readonly<Record<string, unknown>>;
@@ -354,8 +382,20 @@ export class LocalGateway implements GatewayPort {
       payload = await this.#runWithTimeout(adapter, context, contract.timeoutMs, controller);
     } catch (error) {
       if (error instanceof PorticoError && isBusinessRejection(error.code)) {
-        // 适配器在产生副作用之前就拒绝了：删除占位，允许用同一个键重试
-        await this.idempotencyStore.release(scope);
+        // 适配器在产生副作用之前就拒绝了：删除占位，允许用同一个键重试。
+        // release 失败只能记日志——原始业务错误比"占位没删掉"更重要，
+        // 而且残留的 in_progress 会在租约到期后按 uncertain 处理，不会重复执行。
+        try {
+          if (!(await this.idempotencyStore.release(scope, traceId))) {
+            this.#log("idempotency.stale_finalize", "release_no_match", traceId, {
+              capability: contract.capabilityId,
+            });
+          }
+        } catch (cause) {
+          this.#log("idempotency.release_failed", auditFailureReason(cause), traceId, {
+            capability: contract.capabilityId,
+          });
+        }
         await this.#auditOutcomeSwallowing(
           actor,
           contract,
@@ -369,7 +409,7 @@ export class LocalGateway implements GatewayPort {
       }
 
       // 超时或未知异常：结果不确定，之后不再重新执行（P6）
-      await this.idempotencyStore.markUncertain(scope);
+      await this.#markUncertainBestEffort(scope, traceId);
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -384,10 +424,77 @@ export class LocalGateway implements GatewayPort {
 
     // restricted 数据不缓存：重放时只能告诉调用方"已执行"
     const cacheable = contract.dataClassification !== "restricted";
-    await this.idempotencyStore.complete(scope, cacheable ? payload : null);
+
+    // C-3 第 1 条：收尾本身失败时，记录还停在 in_progress。适配器**已经执行过**，
+    // 所以不能把这次当成普通失败——尽力标成 uncertain，之后的同名重放就不会再执行。
+    let finalized: boolean;
+    try {
+      finalized = await this.idempotencyStore.complete(scope, cacheable ? payload : null, traceId);
+    } catch (cause) {
+      await this.#markUncertainBestEffort(scope, traceId);
+      await this.#auditOutcomeSwallowing(
+        actor,
+        contract,
+        params,
+        "UPSTREAM_UNAVAILABLE",
+        traceId,
+        started,
+        "failed",
+      );
+      this.#log("idempotency.complete_failed", auditFailureReason(cause), traceId, {
+        capability: contract.capabilityId,
+      });
+      throw new UpstreamUnavailable(
+        "结果未知：能力已执行，但收尾记录没有写成功，需人工核对后再决定是否重试",
+        { details: { executed: true, trace_id: traceId }, cause },
+      );
+    }
+
+    if (!finalized) {
+      // C-2：影响 0 行——记录已不是"本次占位且 in_progress"。
+      // 不改写记录，只记一条日志。这一次的执行确实发生了，所以照常返回结果，
+      // 但要让运维看见"收尾没生效"。
+      this.#log("idempotency.stale_finalize", "complete_no_match", traceId, {
+        capability: contract.capabilityId,
+      });
+    }
 
     await this.#auditOutcomeOrFail(actor, contract, params, "ok", traceId, started, "succeeded");
     return this.#succeeded(contract, payload, traceId);
+  }
+
+  /** 尽力把记录标成 uncertain。失败只记日志：这时候已经没有更好的选择了。 */
+  async #markUncertainBestEffort(scope: IdempotencyScope, traceId: string): Promise<void> {
+    try {
+      if (!(await this.idempotencyStore.markUncertain(scope, traceId))) {
+        this.#log("idempotency.stale_finalize", "mark_uncertain_no_match", traceId, {
+          capability: scope.capabilityId,
+        });
+      }
+    } catch (cause) {
+      this.#log("idempotency.mark_uncertain_failed", auditFailureReason(cause), traceId, {
+        capability: scope.capabilityId,
+      });
+    }
+  }
+
+  /** 尽力撤销占位。匹配不上或抛错都只记日志，不改变已经决定的错误。 */
+  async #releaseBestEffort(
+    scope: IdempotencyScope,
+    traceId: string,
+    capabilityId: string,
+  ): Promise<void> {
+    try {
+      if (!(await this.idempotencyStore.release(scope, traceId))) {
+        this.#log("idempotency.stale_finalize", "release_no_match", traceId, {
+          capability: capabilityId,
+        });
+      }
+    } catch (cause) {
+      this.#log("idempotency.release_failed", auditFailureReason(cause), traceId, {
+        capability: capabilityId,
+      });
+    }
   }
 
   /** 已有幂等记录时的分支（设计 §5 的分支表）。 */
@@ -423,8 +530,23 @@ export class LocalGateway implements GatewayPort {
     if (record.state === "uncertain" || leaseExpired(record)) {
       if (record.state !== "uncertain") {
         // 租约过期但状态还是 in_progress：执行者可能已写完没来得及收尾。
-        // 落成 uncertain，之后不再重新执行。
-        await this.idempotencyStore.markUncertain(record.scope);
+        // 落成 uncertain，之后不再重新执行。用**记录自己的** trace 作条件：
+        // 万一正主在这期间收尾成功，这次 markUncertain 会因 0 行而不生效。
+        const flipped = await this.idempotencyStore.markUncertain(record.scope, record.traceId);
+        if (!flipped) {
+          this.#log("idempotency.stale_finalize", "lease_expiry_no_match", traceId, {
+            capability: contract.capabilityId,
+          });
+          // 记录已被正主收尾：读一次当前状态，按新状态重新走分支
+          const current = await this.idempotencyStore.get(record.scope);
+          if (current === null) {
+            // 收尾后又被人 release 了（极罕见）：按"没抢到"拒绝，不执行第二次
+            throw new IdempotencyConflict("同一幂等键的记录状态刚刚变化，请重试", {
+              details: { retryable: true },
+            });
+          }
+          return this.#handleExisting(actor, contract, params, current, digest, traceId, started);
+        }
       }
       await this.#auditOutcomeSwallowing(
         actor,
@@ -543,16 +665,9 @@ export class LocalGateway implements GatewayPort {
     if (decision.allowed) {
       return decision;
     }
-    await this.#audit(
-      actor,
-      contract,
-      params,
-      "deny",
-      decision.reason,
-      traceId,
-      "rejected",
-      started,
-    );
+    // M-4：走 #auditDeny。审计失败要吞掉——拒绝本身是安全的，不能让
+    // "记不下来"把 Forbidden 变成一个 500，也不能让审计库的错误顶掉拒绝原因。
+    await this.#auditDeny(actor, contract, params, decision.reason, traceId, started);
     throw new Forbidden(decision.reason);
   }
 
@@ -628,7 +743,18 @@ export class LocalGateway implements GatewayPort {
     try {
       await this.#audit(actor, contract, params, "allow", reason, traceId, resultStatus, started);
     } catch (cause) {
-      throw new UpstreamUnavailable("审计写入失败，已拒绝返回结果", { cause });
+      this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
+        capability: contract.capabilityId,
+        phase: "outcome",
+      });
+      throw new AuditUnavailable("审计写入失败，已扣住结果；请用同一个幂等键重试", {
+        details: {
+          executed: true,
+          retry_with_same_key: true,
+          trace_id: traceId,
+        },
+        cause,
+      });
     }
   }
 
@@ -648,8 +774,11 @@ export class LocalGateway implements GatewayPort {
   ): Promise<void> {
     try {
       await this.#audit(actor, contract, params, "allow", reason, traceId, resultStatus, started);
-    } catch {
-      // 有意吞掉：见上
+    } catch (cause) {
+      this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
+        capability: contract.capabilityId,
+        phase: "outcome",
+      });
     }
   }
 
@@ -670,8 +799,11 @@ export class LocalGateway implements GatewayPort {
   ): Promise<void> {
     try {
       await this.#audit(actor, contract, params, "deny", reason, traceId, resultStatus, started);
-    } catch {
-      // 有意吞掉：见上
+    } catch (cause) {
+      this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
+        capability: contract.capabilityId,
+        phase: "outcome",
+      });
     }
   }
 
@@ -704,6 +836,19 @@ export class LocalGateway implements GatewayPort {
       retentionUntil: retentionDeadline(contract.raw["audit_policy"] === undefined ? null : (contract.raw["audit_policy"] as Record<string, unknown>)["retention_days"], now),
     });
   }
+}
+
+/**
+ * 审计失败的类别。
+ *
+ * 只取错误的构造函数名：pg 的错误文案里会带主机与用户名，不能进日志。
+ */
+function auditFailureReason(error: unknown): string {
+  if (error instanceof Error) {
+    const name = (error.constructor as { name?: string } | undefined)?.name;
+    return typeof name === "string" && name !== "" ? name : "Error";
+  }
+  return typeof error;
 }
 
 function resourceIdOf(params: Readonly<Record<string, unknown>>): string | null {

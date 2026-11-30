@@ -60,6 +60,14 @@ function toRecord(row: IdempotencyRow): IdempotencyRecord {
 
 const WHERE_SCOPE = `org_id = $1 AND actor_id = $2 AND capability_id = $3 AND idempotency_key = $4`;
 
+/**
+ * 收尾专用条件（C-2）。
+ *
+ * 只有"本次占位且仍在执行"的记录才允许收尾：succeeded / uncertain 都是终态，
+ * 一个持有过期快照的调用方不能把别人写好的 succeeded 覆盖成 uncertain。
+ */
+const WHERE_FINALIZE = `${WHERE_SCOPE} AND state = 'in_progress' AND trace_id = $5`;
+
 function scopeValues(scope: IdempotencyScope): unknown[] {
   return [scope.orgId, scope.actorId, scope.capabilityId, scope.idempotencyKey];
 }
@@ -102,29 +110,37 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
     return { kind: "existing", record: existing };
   }
 
-  async complete(scope: IdempotencyScope, response: unknown): Promise<void> {
+  async complete(
+    scope: IdempotencyScope,
+    response: unknown,
+    traceId: string,
+  ): Promise<boolean> {
+    // $1..$4 是 scope，$5 是 trace，$6 是 response
     const result = await this.#pool.query(
       `UPDATE idempotency_records
-          SET state = 'succeeded', response = $5::jsonb
-        WHERE ${WHERE_SCOPE}`,
-      [...scopeValues(scope), JSON.stringify(response ?? null)],
+          SET state = 'succeeded', response = $6::jsonb
+        WHERE ${WHERE_FINALIZE}`,
+      [...scopeValues(scope), traceId, JSON.stringify(response ?? null)],
     );
-    if (result.rowCount !== 1) {
-      throw new Error(`幂等记录不存在，无法完成：${scope.capabilityId}`);
-    }
+    // 影响 0 行不算错误：记录可能已经收尾过，或者是别人的占位。
+    // 由网关记 idempotency.stale_finalize，绝不覆盖。
+    return result.rowCount === 1;
   }
 
-  async release(scope: IdempotencyScope): Promise<void> {
-    await this.#pool.query(`DELETE FROM idempotency_records WHERE ${WHERE_SCOPE}`, [
-      ...scopeValues(scope),
-    ]);
+  async release(scope: IdempotencyScope, traceId: string): Promise<boolean> {
+    const result = await this.#pool.query(
+      `DELETE FROM idempotency_records WHERE ${WHERE_FINALIZE}`,
+      [...scopeValues(scope), traceId],
+    );
+    return result.rowCount === 1;
   }
 
-  async markUncertain(scope: IdempotencyScope): Promise<void> {
-    await this.#pool.query(
-      `UPDATE idempotency_records SET state = 'uncertain', response = NULL WHERE ${WHERE_SCOPE}`,
-      [...scopeValues(scope)],
+  async markUncertain(scope: IdempotencyScope, traceId: string): Promise<boolean> {
+    const result = await this.#pool.query(
+      `UPDATE idempotency_records SET state = 'uncertain', response = NULL WHERE ${WHERE_FINALIZE}`,
+      [...scopeValues(scope), traceId],
     );
+    return result.rowCount === 1;
   }
 
   async get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {

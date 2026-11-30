@@ -20,6 +20,12 @@ export const ERROR_CODES = {
   RATE_LIMITED: "RATE_LIMITED",
   IDEMPOTENCY_CONFLICT: "IDEMPOTENCY_CONFLICT",
   INVALID_CONTRACT: "INVALID_CONTRACT",
+  /**
+   * 审计写不进去而扣住了结果。**不是**普通的"上游不可用"：
+   * 调用方如果换一个新键重试，可能会重复执行；必须用**同一个幂等键**重试，
+   * 那会走到重放分支，把已经执行过的那次结果取回来。
+   */
+  AUDIT_UNAVAILABLE: "AUDIT_UNAVAILABLE",
 } as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
@@ -111,4 +117,13 @@ export class IdempotencyConflict extends PorticoError {
 export class InvalidContract extends PorticoError {
   override readonly code = ERROR_CODES.INVALID_CONTRACT;
   override readonly httpStatus: number = 422;
+}
+
+/**
+ * 审计写不进去，因此结果被扣住。503：这是"稍后用同一个键重试就好"的暂时性故障，
+ * 不是调用方的错。
+ */
+export class AuditUnavailable extends PorticoError {
+  override readonly code = ERROR_CODES.AUDIT_UNAVAILABLE;
+  override readonly httpStatus: number = 503;
 }

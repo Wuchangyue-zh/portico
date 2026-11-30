@@ -88,27 +88,29 @@ export async function preflight(pool: StorePool, options: PreflightOptions): Pro
         "请先运行 `pnpm db:migrate`；运行时不会自动迁移。",
     );
   }
-  if (actual > expected) {
-    // 代码比库旧：滚动升级时会出现。不阻止启动，但必须让人看见
-    return {
-      warnings: [
-        `数据库迁移版本（${String(actual)}）高于本进程支持的版本（${String(expected)}）：` +
-          "当前进程可能是旧版本，请确认部署顺序",
-      ],
-      superuser: await probeSuperuser(pool, options),
-      version: actual,
-    };
+
+  // C-1（§14 第 1 条）：超级用户检查与迁移版本无关，必须每次都执行。
+  // 原来 actual > expected 的分支直接 return，把这项检查整个跳过了——
+  // 而"代码比库旧"正是滚动升级时最常见的生产场景。
+  const superuser = await probeSuperuser(pool, options);
+  if (superuser && isProduction(options.env)) {
+    throw new Error(
+      "PORTICO_ENV=production 但连接账号是超级用户。\n" +
+        "超级用户可以绕过审计表的追加限制（禁用触发器），生产环境必须用受限角色，见 packages/store-postgres/sql/roles.sql。",
+    );
   }
 
-  const superuser = await probeSuperuser(pool, options);
   const warnings: string[] = [];
+  if (actual > expected) {
+    // §14 第 1 条：代码不认识新的表结构时**拒绝启动**，不再只是告警。
+    // 旧代码写新表可能违反新增的约束，宁可让部署失败也不要写坏数据。
+    throw new Error(
+      `数据库迁移版本（${String(actual)}）高于本进程支持的版本（${String(expected)}）：` +
+        "当前进程不认识这些表结构，拒绝启动。请部署与数据库匹配的版本，或等待升级完成。",
+    );
+  }
+
   if (superuser) {
-    if (isProduction(options.env)) {
-      throw new Error(
-        "PORTICO_ENV=production 但连接账号是超级用户。\n" +
-          "超级用户可以绕过审计表的追加限制（禁用触发器），生产环境必须用受限角色，见 packages/store-postgres/sql/roles.sql。",
-      );
-    }
     warnings.push("连接账号是超级用户：开发环境可用，但审计的\"只能追加\"不防人为篡改");
   }
 

@@ -62,12 +62,22 @@ export type ClaimResult =
 export interface IdempotencyStore {
   /** 原子占位。已有记录时返回它，不覆盖。 */
   claim(input: ClaimInput): Promise<ClaimResult>;
-  /** 执行成功：置 succeeded 并保存可重放的响应。 */
-  complete(scope: IdempotencyScope, response: unknown): Promise<void>;
-  /** 明确的业务失败：删除占位，允许同一个键重试。 */
-  release(scope: IdempotencyScope): Promise<void>;
-  /** 超时或未知异常：置 uncertain，之后不再重新执行。 */
-  markUncertain(scope: IdempotencyScope): Promise<void>;
+  /**
+   * 执行成功：置 succeeded 并保存可重放的响应。
+   *
+   * `traceId` 是**本次占位**的 trace。只在该记录仍是 in_progress 且 trace 匹配时才生效：
+   * 否则一个持有过期快照的调用方能把别人已经写好的 succeeded 覆盖掉（C-2）。
+   * 影响 0 行时返回 false（不抛错），由网关记一条 \`idempotency.stale_finalize\`。
+   */
+  complete(scope: IdempotencyScope, response: unknown, traceId: string): Promise<boolean>;
+  /** 明确的业务失败：删除占位，允许同一个键重试。同样必须匹配本次占位的 trace。 */
+  release(scope: IdempotencyScope, traceId: string): Promise<boolean>;
+  /**
+   * 超时或未知异常：置 uncertain，之后不再重新执行。
+   *
+   * 同样只对"本次占位且仍是 in_progress"的记录生效——succeeded 是终态。
+   */
+  markUncertain(scope: IdempotencyScope, traceId: string): Promise<boolean>;
   get(scope: IdempotencyScope): Promise<IdempotencyRecord | null>;
 }
 
@@ -104,28 +114,37 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async complete(scope: IdempotencyScope, response: unknown): Promise<void> {
+  async complete(scope: IdempotencyScope, response: unknown, traceId: string): Promise<boolean> {
     const key = scopeKey(scope);
     const existing = this.#records.get(key);
-    if (existing === undefined) {
-      throw new Error(`幂等记录不存在，无法完成：${scope.capabilityId}`);
+    // C-2：只有"本次占位且仍在执行"才允许收尾。succeeded / uncertain 都是终态。
+    if (existing?.state !== "in_progress" || existing.traceId !== traceId) {
+      return false;
     }
     this.#records.set(key, { ...existing, state: "succeeded", response });
+    return true;
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async release(scope: IdempotencyScope): Promise<void> {
-    this.#records.delete(scopeKey(scope));
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async markUncertain(scope: IdempotencyScope): Promise<void> {
+  async release(scope: IdempotencyScope, traceId: string): Promise<boolean> {
     const key = scopeKey(scope);
     const existing = this.#records.get(key);
-    if (existing === undefined) {
-      return;
+    if (existing?.state !== "in_progress" || existing.traceId !== traceId) {
+      return false;
+    }
+    this.#records.delete(key);
+    return true;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async markUncertain(scope: IdempotencyScope, traceId: string): Promise<boolean> {
+    const key = scopeKey(scope);
+    const existing = this.#records.get(key);
+    if (existing?.state !== "in_progress" || existing.traceId !== traceId) {
+      return false;
     }
     this.#records.set(key, { ...existing, state: "uncertain", response: null });
+    return true;
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
