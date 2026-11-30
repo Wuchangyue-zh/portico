@@ -8,10 +8,23 @@
  */
 import { Forbidden, LocalGateway } from "@portico/runtime";
 import { makeDirectory, makeIdp, makeRegistry } from "@portico/runtime/test-support";
-import { AdapterRegistry, Auditor, IdentityProvider, memoryEvents } from "@portico/runtime";
+import { AdapterRegistry, IdentityProvider, memoryEvents } from "@portico/runtime";
+import type { AuditSink, IdempotencyStore } from "@portico/runtime";
 import { MockCrmAdapter, MockErpAdapter } from "@portico/mock-legacy";
+import { openStoresFromEnv } from "@portico/store-postgres";
 
 const RANGE = { start_date: "2026-11-01", end_date: "2026-11-22" };
+
+/**
+ * 演示用的落点。设置 PORTICO_DATABASE_URL 时用 Postgres，否则用内存实现。
+ * 与 mcp-server.ts 走同一套启动期检查（迁移版本、超级用户、生产环境约束）。
+ */
+const stores = await openStoresFromEnv(process.env, {
+  logger: (message: string): void => {
+    console.error(message);
+  },
+});
+console.error(`[配置] 审计与幂等落点：${stores.mode === "postgres" ? "PostgreSQL" : "内存（不持久化）"}`);
 
 function line(title = ""): void {
   console.log(`\n${"─".repeat(72)}`);
@@ -21,7 +34,7 @@ function line(title = ""): void {
   }
 }
 
-function build(): {
+function build(audit: AuditSink, idempotency: IdempotencyStore): {
   directory: ReturnType<typeof makeDirectory>;
   idp: IdentityProvider;
   registry: ReturnType<typeof makeRegistry>;
@@ -36,7 +49,13 @@ function build(): {
   adapters.register(new MockErpAdapter());
   adapters.register(crm);
 
-  return { directory, idp, registry, gateway: new LocalGateway(registry, adapters, new Auditor()), crm };
+  return {
+    directory,
+    idp,
+    registry,
+    gateway: new LocalGateway(registry, adapters, audit, idempotency),
+    crm,
+  };
 }
 
 interface Row {
@@ -45,7 +64,7 @@ interface Row {
 }
 
 async function main(): Promise<void> {
-  const { directory, idp, registry, gateway, crm } = build();
+  const { directory, idp, registry, gateway, crm } = build(stores.audit, stores.idempotency);
   const south = idp.authenticate(idp.issue("U-1001"));
   const north = idp.authenticate(idp.issue("U-1002"));
   const intern = idp.authenticate(idp.issue("U-1003"));
@@ -180,4 +199,8 @@ async function main(): Promise<void> {
   console.log("  Obot / Archestra 的真实行为、真实 OAuth 委托、网络层防绕过均未验证。");
 }
 
-await main();
+try {
+  await main();
+} finally {
+  await stores.close();
+}

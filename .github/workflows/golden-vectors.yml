@@ -1,0 +1,49 @@
+name: Golden vectors
+
+# 从 tag `poc-python-final` 重算跨语言黄金向量，与仓库里的 expected.json 做 diff。
+#
+# 为什么单独一个 workflow：GitHub 的 `paths` 过滤只能用在 workflow 级。放进 ci.yml
+# 的话，要么每次 push 都白跑一遍（tag 内容永不变，等于重复验证一个常量），
+# 要么就得用 head_commit.modified 这种只看最后一个提交的脆弱写法。
+#
+# 触发时机：期望值或生成脚本变了的时候，以及手动触发。
+on:
+  push:
+    paths:
+      - "tools/golden/**"
+      - ".github/workflows/golden-vectors.yml"
+  pull_request:
+    paths:
+      - "tools/golden/**"
+      - ".github/workflows/golden-vectors.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  golden-vectors:
+    name: Golden vectors @ poc-python-final
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # 参考实现不在工作区里，从附注 tag 检出到独立目录
+      - uses: actions/checkout@v4
+        with:
+          ref: poc-python-final
+          path: poc-final
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Recompute golden vectors from the tag
+        run: >-
+          python tools/golden/generate.py
+          --mock-erp poc-final/poc/src/portico_poc/adapters/mock_erp.py
+          > /tmp/recomputed.json
+
+      - name: Diff against the committed expectations
+        run: diff -u tools/golden/expected.json /tmp/recomputed.json

@@ -10,12 +10,14 @@
 import {
   AdapterRegistry,
   Auditor,
+  MemoryIdempotencyStore,
   CapabilityRegistry,
   GroupPolicy,
   IdentityBridge,
   LocalGateway,
   PorticoMcpApp,
 } from "@portico/runtime";
+import type { AuditSink, IdempotencyStore } from "@portico/runtime";
 import { loadContracts } from "@portico/contract";
 
 import { dirname, join, resolve } from "node:path";
@@ -55,6 +57,15 @@ export function buildGroupPolicies(): Record<string, GroupPolicy> {
 export interface DemoAppOptions {
   readonly gatewaySecret: string;
   readonly orgId?: string;
+  /**
+   * 审计与幂等的落点。缺省是内存实现（单机演示、单元测试）。
+   * 用 Postgres 时由调用方（scripts/mcp-server.ts）注入，mock-legacy 不依赖
+   * @portico/store-postgres，以免示例包把 pg 拖进来。
+   */
+  readonly stores?: {
+    readonly audit: AuditSink;
+    readonly idempotency: IdempotencyStore;
+  };
 }
 
 /**
@@ -77,7 +88,12 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
   adapters.register(new MockErpAdapter());
   adapters.register(new MockCrmAdapter());
 
-  const gateway = new LocalGateway(registry, adapters, new Auditor());
+  const gateway = new LocalGateway(
+    registry,
+    adapters,
+    options.stores?.audit ?? new Auditor(),
+    options.stores?.idempotency ?? new MemoryIdempotencyStore(),
+  );
   const bridge = new IdentityBridge(buildGroupPolicies(), {
     orgId: options.orgId ?? "org-demo",
   });

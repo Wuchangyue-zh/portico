@@ -14,6 +14,7 @@
  */
 import { createDemoApp } from "@portico/mock-legacy";
 import { startMcpServer } from "@portico/runtime";
+import { openStoresFromEnv } from "@portico/store-postgres";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -96,7 +97,27 @@ class SmokeTimeout extends Error {
   }
 }
 
-const app = createDemoApp({ gatewaySecret: SECRET, orgId: ORG_ID });
+/**
+ * PG 模式：`PORTICO_SMOKE_DB=1` 时先跑迁移，再用 Postgres 落点，最后从
+ * audit_events 里按 trace 查出这次调用。默认是内存模式（不碰数据库）。
+ *
+ * 之所以在 smoke 里自动迁移：这个脚本本来就只对开发/测试库跑（CI 的服务容器、
+ * 本地 portico 库），而运行时是不自动迁移的——两件事分开，避免把"运行时能自己
+ * 建表"当成可用性保障。
+ */
+const USE_DB = process.env["PORTICO_SMOKE_DB"] === "1";
+
+const stores = await openStoresFromEnv(process.env, {
+  logger: (message: string): void => {
+    console.error(message);
+  },
+  migrateFirst: USE_DB,
+});
+if (USE_DB && stores.mode !== "postgres") {
+  throw new Error("PORTICO_SMOKE_DB=1 但没有配置 PORTICO_DATABASE_URL");
+}
+
+const app = createDemoApp({ gatewaySecret: SECRET, orgId: ORG_ID, stores });
 const server = await startMcpServer({
   app,
   config: { gatewaySecret: SECRET, orgId: ORG_ID, host: "127.0.0.1", port: 0 },
@@ -191,6 +212,31 @@ async function runChecks(): Promise<void> {
     console.log(`[6] 伪造身份（无网关密钥）→ HTTP ${String(status)} 拒绝`);
     check(status === 401, `伪造身份未被 401 拒绝，实际：${String(status)}`);
   }
+
+  // ---- 6. PG 模式：从审计表里查到这次调用 ----
+  if (USE_DB) {
+    const events = await stores.audit.list({ orgId: ORG_ID, actorId: "U-1001" });
+    const outcomes = events.filter(
+      (event) =>
+        event.capabilityId === "erp.order.search" &&
+        event.phase === "outcome" &&
+        event.resultStatus === "succeeded",
+    );
+    const last = outcomes.at(-1);
+    if (last === undefined) {
+      failures.push("PG 模式：审计表里查不到这次成功调用");
+    } else {
+      const byTrace = await stores.audit.findByTrace(last.traceId);
+      console.log(
+        `[7] PG 审计 → trace=${last.traceId} 事件数=${String(byTrace.length)} 能力=${last.capabilityId}`,
+      );
+      check(byTrace.length >= 1, "PG 模式：按 trace 查不到审计事件");
+      check(
+        byTrace.some((event) => event.decision === "allow"),
+        "PG 模式：审计里没有 allow 记录",
+      );
+    }
+  }
 }
 
 try {
@@ -219,6 +265,7 @@ try {
   // 无论成功、失败还是超时，服务都要关掉：close 内部会 closeAllConnections，
   // 这样进程能自己退出，CI 不会留孤儿进程。
   await server.close();
+  // PG 模式的收尾在下面的 finally 之后单独做（要查完审计表再关池子）
 }
 
 console.log();

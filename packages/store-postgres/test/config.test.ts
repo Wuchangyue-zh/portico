@@ -1,0 +1,104 @@
+/**
+ * 启动期配置的单元测试（设计 §12 第 7 条）。
+ *
+ * `planStores` 是纯函数，`preflight` 的数据库部分用探针替身注入，所以这些用例
+ * 不需要真实数据库。真实库上的 preflight 在 postgres-store.test.ts 里另有用例。
+ */
+import { describe, expect, it } from "vitest";
+
+import { preflight, planStores } from "../src/index.ts";
+import type { StorePool } from "../src/index.ts";
+
+const DSN = "postgresql://user:pass@localhost:5432/portico";
+
+/** 只需要 withClient 的最小替身：把 preflight 的 currentVersion 查询接住。 */
+function fakePool(version: number): StorePool {
+  return {
+    schema: "portico",
+    withClient: async <T>(run: (client: never) => Promise<T>): Promise<T> => {
+      // preflight 只用到 currentVersion 里的 client.query("SELECT max(version) …")
+      const client = {
+        query: (): Promise<{ rows: { version: number }[] }> => Promise.resolve({ rows: [{ version }] }),
+      };
+      return run(client as never);
+    },
+  } as unknown as StorePool;
+}
+
+describe("planStores：该用内存还是 Postgres", () => {
+  it("没有连接串且不是生产环境：内存实现 + 明确告警", () => {
+    const plan = planStores({});
+
+    expect(plan.mode).toBe("memory");
+    expect(plan.errors).toEqual([]);
+    expect(plan.warnings.join()).toContain("审计与幂等记录只在内存里");
+  });
+
+  it("没有连接串但 PORTICO_ENV=production：拒绝启动", () => {
+    const plan = planStores({ PORTICO_ENV: "production" });
+
+    expect(plan.errors.join()).toContain("未配置 PORTICO_DATABASE_URL");
+  });
+
+  it("有连接串：走 Postgres，不管是不是生产环境", () => {
+    expect(planStores({ PORTICO_DATABASE_URL: DSN }).mode).toBe("postgres");
+    expect(planStores({ PORTICO_DATABASE_URL: DSN, PORTICO_ENV: "production" }).mode).toBe(
+      "postgres",
+    );
+  });
+
+  it("PORTICO_ENV 大小写不敏感，其它值不算生产", () => {
+    expect(planStores({ PORTICO_ENV: "PRODUCTION" }).errors).not.toEqual([]);
+    expect(planStores({ PORTICO_ENV: "staging" }).errors).toEqual([]);
+  });
+});
+
+describe("preflight：连上库之后的检查", () => {
+  it("迁移落后于代码：拒绝启动并提示 pnpm db:migrate", async () => {
+    await expect(
+      preflight(fakePool(0), { schema: "portico", env: {} }),
+    ).rejects.toThrow(/已.?迁移|pnpm db:migrate/);
+  });
+
+  it("迁移已是最新：通过，版本号一致", async () => {
+    const result = await preflight(fakePool(1), {
+      schema: "portico",
+      env: {},
+      probeSuperuser: () => Promise.resolve(false),
+    });
+
+    expect(result.version).toBe(1);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("库里的版本比代码新：告警但不阻止启动", async () => {
+    const result = await preflight(fakePool(99), {
+      schema: "portico",
+      env: {},
+      probeSuperuser: () => Promise.resolve(false),
+    });
+
+    expect(result.warnings.join()).toContain("高于本进程支持的版本");
+  });
+
+  it("开发环境下超级用户只告警", async () => {
+    const result = await preflight(fakePool(1), {
+      schema: "portico",
+      env: {},
+      probeSuperuser: () => Promise.resolve(true),
+    });
+
+    expect(result.superuser).toBe(true);
+    expect(result.warnings.join()).toContain("超级用户");
+  });
+
+  it("生产环境下超级用户拒绝启动", async () => {
+    await expect(
+      preflight(fakePool(1), {
+        schema: "portico",
+        env: { PORTICO_ENV: "production" },
+        probeSuperuser: () => Promise.resolve(true),
+      }),
+    ).rejects.toThrow(/超级用户/);
+  });
+});
