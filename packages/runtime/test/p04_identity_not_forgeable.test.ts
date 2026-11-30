@@ -211,4 +211,37 @@ describe("test_p04_identity_not_forgeable.py", () => {
 
     expect(idp.authenticate(token).subjectId).toBe("U-1001");
   });
+
+  // ---- 预备要求 ⑩：入口的运行时类型判断 ----
+
+  it("⑩ 令牌不是字符串时拒绝，而不是在 split 上抛 TypeError", () => {
+    // 原来 authenticate(token: string) 只有类型标注，没有运行期判断：
+    // 传 null/数字/对象会在 token.split 处抛 TypeError（500），而不是 401。
+    const idp = makeIdp();
+
+    const badTokens: unknown[] = [null, undefined, 12_345, {}, ["a", "b", "c"], Symbol("t")];
+    for (const bad of badTokens) {
+      expect(() => idp.authenticate(bad as string), typeof bad).toThrow(Unauthorized);
+    }
+  });
+
+  it("⑩ sub 不是字符串时拒绝（数组/数字不能被 String() 悄悄转成合法主体）", () => {
+    // String(["U-1001"]) === "U-1001"，会把数组载荷变成一个合法主体。
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+    const exp = now + 600;
+
+    for (const sub of [["U-1001"], 1001, { id: "U-1001" }, "", null]) {
+      const token = signForTest({ sub, org: "org-demo", iat: now, exp });
+      expect(() => idp.authenticate(token), JSON.stringify(sub)).toThrow(Unauthorized);
+    }
+  });
+
+  it("⑩ sub 是正常字符串时仍然通过", () => {
+    const idp = makeIdp();
+    const now = Math.floor(Date.now() / 1000);
+    const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now, exp: now + 600 });
+
+    expect(idp.authenticate(token).subjectId).toBe("U-1001");
+  });
 });

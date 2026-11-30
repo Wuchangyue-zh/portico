@@ -30,7 +30,6 @@
     "@portico/contract": "workspace:*",
     "@portico/runtime": "workspace:*",
     "@portico/mock-legacy": "workspace:*",
-    "@portico/test-fixtures": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2"
   }
 }

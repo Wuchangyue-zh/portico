@@ -18,6 +18,7 @@ import type { Adapter, AdapterRegistry } from "./adapter.ts";
 import { ExecutionContext as Context } from "./adapter.ts";
 import { Forbidden, PorticoError, UpstreamUnavailable, ValidationError } from "./errors.ts";
 import type { Actor } from "./identity.ts";
+import { isValidIdempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH } from "./idempotency.ts";
 import { authorize } from "./policy.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { CapabilityRegistry } from "./registry.ts";
@@ -174,15 +175,30 @@ export class LocalGateway implements GatewayPort {
     // 先鉴权再校验入参：反过来会把 schema 细节泄露给无权限的调用方
     validateInput(contract, params);
 
-    if (contract.sideEffect !== "none" && !idempotencyKey) {
-      throw new ValidationError(`能力 ${capabilityId} 有业务副作用，必须携带幂等键`, {
-        details: { capability_id: capabilityId },
-      });
+    if (contract.sideEffect !== "none") {
+      if (!idempotencyKey) {
+        throw new ValidationError(`能力 ${capabilityId} 有业务副作用，必须携带幂等键`, {
+          details: { capability_id: capabilityId },
+        });
+      }
+      // D-34：键由模型自填，只判非空的话一个 900KB 的字符串也能进内存流水。
+      // 长度与字符集在这里强制，MCP 注入的 schema 用的是同一份定义。
+      if (!isValidIdempotencyKey(idempotencyKey)) {
+        throw new ValidationError(
+          `幂等键不合法：只允许字母、数字与 . _ : -，长度 1–${String(MAX_IDEMPOTENCY_KEY_LENGTH)}`,
+          { details: { field: "idempotency_key", capability_id: capabilityId } },
+        );
+      }
     }
 
     const controller = new AbortController();
-    const effectiveParams =
-      Object.keys(decision.effectiveParams).length > 0 ? decision.effectiveParams : params;
+    // 即使 policy 没产出 effectiveParams，也拷一份：适配器拿到的不该是调用方（或
+    // MCP 协议层）传进来的那个对象，否则对它的任何改动都会反向影响上游。
+    // 用 null 原型：上游对象若被污染过原型，这里也一并切断。
+    const effectiveParams = Object.assign(
+      Object.create(null) as Record<string, unknown>,
+      Object.keys(decision.effectiveParams).length > 0 ? decision.effectiveParams : params,
+    );
     const context = new Context({
       actor,
       contract,

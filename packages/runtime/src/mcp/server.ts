@@ -60,8 +60,42 @@ export const DEFAULT_TOOLS: readonly ToolBinding[] = [
   },
 ];
 
-/** 幂等键在参数里的字段名。只对有副作用的能力注入（D-22）。 */
-export const IDEMPOTENCY_KEY_PARAM = "idempotency_key";
+/** 幂等键在参数里的字段名（定义在 idempotency.ts，这里重新导出便于调用方使用）。 */
+export {
+  IDEMPOTENCY_KEY_PARAM,
+  IDEMPOTENCY_KEY_PATTERN,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  isValidIdempotencyKey,
+} from "../idempotency.ts";
+import {
+  IDEMPOTENCY_KEY_PARAM,
+  IDEMPOTENCY_KEY_PATTERN,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+} from "../idempotency.ts";
+
+/** 密钥最短长度。太短的共享密钥等于没有。 */
+export const MIN_SECRET_LENGTH = 16;
+
+/**
+ * 校验网关共享密钥。空、全空白、过短都在这里拒。
+ *
+ * 构造函数与 readConfigFromEnv 共用同一份判断：只在读环境变量时检查的话，
+ * 直接 `new PorticoMcpApp({gatewaySecret: "x"})` 仍然能建起来（评审 §4 ②）。
+ */
+export function assertGatewaySecret(secret: string): void {
+  if (secret === "") {
+    throw new ValidationError("必须配置网关共享密钥，否则任何人都能伪造身份头");
+  }
+  if (secret.trim() === "") {
+    throw new ValidationError("网关共享密钥不能全是空白字符");
+  }
+  if (secret.length < MIN_SECRET_LENGTH) {
+    throw new ValidationError(
+      `网关共享密钥太短（至少 ${String(MIN_SECRET_LENGTH)} 个字符）。` +
+        "过短的共享密钥可被暴力猜测，等于没有这道防线。",
+    );
+  }
+}
 
 /** 控制工具的入参结构：不接受任何参数。 */
 const EMPTY_INPUT_SCHEMA = {
@@ -94,9 +128,8 @@ export class PorticoMcpApp {
   readonly #orgId: string;
 
   constructor(options: PorticoMcpAppOptions) {
-    if (options.gatewaySecret === "") {
-      throw new ValidationError("必须配置网关共享密钥，否则任何人都能伪造身份头");
-    }
+    // D-26：与 readConfigFromEnv 用同一份校验，直接构造也不能用"x"这样的密钥
+    assertGatewaySecret(options.gatewaySecret);
     this.gateway = options.gateway;
     this.registry = options.registry;
     this.bridge = options.bridge;
@@ -148,11 +181,18 @@ export class PorticoMcpApp {
     }
 
     const properties = (schema["properties"] ?? {}) as Record<string, unknown>;
+    if (Object.hasOwn(properties, IDEMPOTENCY_KEY_PARAM)) {
+      // 注册时已经拒过一次（registry.ts）；这里再挡一次，防止绕过注册中心直接构造。
+      throw new ValidationError(`契约不得声明 ${IDEMPOTENCY_KEY_PARAM} 字段`);
+    }
     properties[IDEMPOTENCY_KEY_PARAM] = {
       type: "string",
+      minLength: 1,
+      maxLength: MAX_IDEMPOTENCY_KEY_LENGTH,
+      pattern: IDEMPOTENCY_KEY_PATTERN.source,
       description:
         "幂等键。同一键重放不会产生第二次业务副作用；同一键配不同参数会被拒绝。" +
-        "请为每条新的业务指令生成新的键。",
+        "请为每条新的业务指令生成新的键。允许的字符：字母、数字与 . _ : -，长度 1–128。",
     };
     schema["properties"] = properties;
     const required = Array.isArray(schema["required"])
@@ -213,15 +253,35 @@ export function resolveInvocation(
   args: Record<string, unknown>,
 ): { params: Record<string, unknown>; idempotencyKey: string | null } {
   if (contract.sideEffect === "none") {
-    return { params: args, idempotencyKey: null };
+    return { params: toNullPrototypeParams(args), idempotencyKey: null };
   }
 
-  const params = Object.fromEntries(
-    Object.entries(args).filter(([key]) => key !== IDEMPOTENCY_KEY_PARAM),
-  );
+  const params = toNullPrototypeParams(args, IDEMPOTENCY_KEY_PARAM);
   const key = args[IDEMPOTENCY_KEY_PARAM];
   // 类型不对就交给网关按"缺少幂等键"处理，不要在这里猜
   return { params, idempotencyKey: typeof key === "string" ? key : null };
+}
+
+/**
+ * 把参数拷到一个 null 原型对象上，可排除某个键。
+ *
+ * 为什么必须拷：SDK 的协议层用 zod 的 `z.record` 装配 `arguments`，而 zad 用的是
+ * 普通对象。如果它是用 `obj["__proto__"] = v` 装配的，`args` 的原型就已经被替换，
+ * 下游 `params.region` 会沿原型链读到攻击者给的值。拷到 null 原型上之后，
+ * 无论上游发生了什么，交给网关的都只是一张纯字典型的表。
+ */
+export function toNullPrototypeParams(
+  args: Record<string, unknown>,
+  omitKey?: string,
+): Record<string, unknown> {
+  const params: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(args)) {
+    if (omitKey !== undefined && key === omitKey) {
+      continue;
+    }
+    params[key] = value;
+  }
+  return params;
 }
 
 /** 从 handler 的 extra 里取头所需的最小结构（只依赖我们真正用到的字段）。 */
@@ -279,7 +339,8 @@ async function runTool(
       };
       return { content: toText(payload) };
     }
-    // 非平台错误不吞：交给 SDK 记日志，但仍然给调用方一个可判断的形状
+    // 非平台错误：不把内部细节回给调用方，但**确实吞掉了**——所以给调用方一个
+    // 可判断的 INTERNAL 形状，同时由 HTTP 层/调用方的日志记录（见 logMcpEvent）。
     const payload: ToolResponse = {
       status: "failed",
       error: { code: "INTERNAL", message: "服务内部错误" },
@@ -313,6 +374,20 @@ export function buildMcpServer(app: PorticoMcpApp): Server {
     const args = request.params.arguments ?? {};
 
     if (request.params.name === CONTROL_TOOL_LIST_CAPABILITIES) {
+      // D-24：控制工具的 schema 声明了 additionalProperties:false，handler 也必须
+      // 真的拒绝多余参数——否则 schema 与行为自相矛盾，调用方会以为参数被看见了。
+      const extraKeys = Object.keys(args);
+      if (extraKeys.length > 0) {
+        return {
+          content: toText({
+            status: "failed",
+            error: {
+              code: "VALIDATION_ERROR",
+              message: `list_capabilities 不接受参数：${extraKeys.join(", ")}`,
+            },
+          }),
+        };
+      }
       try {
         const actor = app.actorFromHeaders(headersFromExtra(extra));
         return {
@@ -365,8 +440,8 @@ export interface McpServerConfig {
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8099;
 
-/** 密钥最短长度。太短的共享密钥等于没有。 */
-export const MIN_SECRET_LENGTH = 16;
+/** 端口只接受十进制数字串：Number("0x1f90") 与 Number("1e3") 都会被接受，不能这么放。 */
+const DECIMAL_PORT = /^\d+$/;
 
 /**
  * 从环境变量读配置。缺失或不合规时抛错，由 main 捕获后以退出码 1 结束。
@@ -382,23 +457,30 @@ export function readConfigFromEnv(env: Record<string, string | undefined>): McpS
         "用来证明请求确实来自网关——X-Obot-* 归属头本身没有签名。",
     );
   }
-  if (gatewaySecret.length < MIN_SECRET_LENGTH) {
-    throw new ValidationError(
-      `PORTICO_GATEWAY_SECRET 太短（至少 ${String(MIN_SECRET_LENGTH)} 个字符）。` +
-        "过短的共享密钥可被暴力猜测，等于没有这道防线。",
-    );
+  // D-26：与构造函数共用同一份判断（空、全空白、过短）
+  assertGatewaySecret(gatewaySecret);
+
+  // D-27：空串会让 server.listen(port, "") 绑到 :: / 0.0.0.0，悄悄绕开默认值
+  const rawHost = env["PORTICO_HOST"];
+  const host = rawHost ?? DEFAULT_HOST;
+  if (host.trim() === "") {
+    throw new ValidationError("PORTICO_HOST 不能为空串或全空白；如需绑所有地址请显式写 0.0.0.0");
   }
 
-  const rawPort = env["PORTICO_PORT"] ?? String(DEFAULT_PORT);
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
-    throw new ValidationError(`PORTICO_PORT 不是合法端口：${rawPort}`);
+  const rawPort = env["PORTICO_PORT"];
+  const portText = rawPort ?? String(DEFAULT_PORT);
+  if (!DECIMAL_PORT.test(portText)) {
+    throw new ValidationError(`PORTICO_PORT 必须是十进制数字：${portText}`);
+  }
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new ValidationError(`PORTICO_PORT 超出范围（1–65535）：${portText}`);
   }
 
   return {
     gatewaySecret,
     orgId: env["PORTICO_ORG_ID"] ?? "org-demo",
-    host: env["PORTICO_HOST"] ?? DEFAULT_HOST,
+    host,
     port,
   };
 }

@@ -7,7 +7,7 @@
  * 用法：pnpm demo
  */
 import { Forbidden, LocalGateway } from "@portico/runtime";
-import { makeDirectory, makeIdp, makeRegistry } from "@portico/test-fixtures";
+import { makeDirectory, makeIdp, makeRegistry } from "@portico/runtime/test-support";
 import { AdapterRegistry, Auditor, IdentityProvider } from "@portico/runtime";
 import { MockCrmAdapter, MockErpAdapter } from "@portico/mock-legacy";
 

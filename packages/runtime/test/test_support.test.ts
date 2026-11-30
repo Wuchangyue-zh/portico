@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { SECRET, makeDirectory, makeIdp, makeRegistry, orgSnapshot } from "../src/index.ts";
+import { SECRET, makeDirectory, makeIdp, makeRegistry, orgSnapshot } from "../src/testing/fixtures.ts";
 
 describe("共享夹具", () => {
   it("组织快照未变（角色、权限、数据范围）", () => {

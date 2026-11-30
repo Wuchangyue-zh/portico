@@ -171,9 +171,9 @@ describe("test_erp_pagination.py", () => {
       const cursor = pageOf(
         await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
       ).next_cursor;
-      // 先确认游标真的存在：否则下面拿 null 去调，会因为"没有游标"而报别的错，
-      // 用例看着绿，其实根本没测到绑定。
-      expect(cursor).not.toBeNull();
+      // 先确认游标真的是个字符串（not.toBeNull() 对 undefined 也放行），
+      // 否则下面拿空游标去调，会因为"没有游标"而报别的错，用例看着绿其实没测到绑定。
+      expect(cursor).toEqual(expect.any(String));
 
       const error = await gateway
         .invoke(actorSouth, "erp.order.search", {
@@ -196,7 +196,7 @@ describe("test_erp_pagination.py", () => {
     const cursor = pageOf(
       await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
     ).next_cursor;
-    expect(cursor).not.toBeNull();
+    expect(cursor).toEqual(expect.any(String));
 
     const [body = "", signature = ""] = String(cursor).split(".");
     const flipped = `${body.startsWith("A") ? "B" : "A"}${body.slice(1)}`;
@@ -227,7 +227,7 @@ describe("test_erp_pagination.py", () => {
     const foreign = pageOf(
       await other.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
     ).next_cursor;
-    expect(foreign).not.toBeNull();
+    expect(foreign).toEqual(expect.any(String));
 
     const error = await gateway
       .invoke(actorSouth, "erp.order.search", {
@@ -345,6 +345,35 @@ describe("跨语言黄金向量", () => {
 
     expect(page.total).toBe(30);
     expect(page.rows).toHaveLength(5);
+    expect(page.next_cursor).toBe(GOLDEN_CURSOR);
+  });
+
+  it("增补平面字符参与区域排序时仍与 Python 一致（码点序，不是 UTF-16 码元序）", async () => {
+    // 上一条向量里的中/华都是 BMP 字符：UTF-16 码元序与码点序在这里完全一致，
+    // 所以它**区分不出**"默认 sort()"与"码点排序"（第 5 轮评审 §2 a）。
+    // 这一条用 U+FF5E（～）与 U+1F600（😀）：
+    //   码点序：U+FF5E(65534) < U+1F600(128512) → ["south-china","～","😀"]
+    //   UTF-16 码元序：😀 的高位代理 0xD83D(55357) < 0xFF5E(65534) → 顺序反过来
+    // 期望值由本机 Python 生成。
+    const GOLDEN_CURSOR =
+      "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNTVkNTgxOGQ3NzVhODJiM2FkOGM4MjNhYTFiNzBlOGQifQ.fDkIwj07jOob7GIO_LRhdA";
+
+    const { actorSouth } = makeWorld();
+    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(GOLDEN_CURSOR_KEY) });
+    const ctx = new ExecutionContext({
+      actor: actorSouth,
+      contract: null,
+      params: { start_date: "2026-11-01", end_date: "2026-11-22", page_size: 5 },
+      dataScope: { region: new Set(["south-china", "～", "\u{1F600}"]) },
+      idempotencyKey: null,
+      traceId: "trc_test",
+      deadlineMs: 5000,
+      signal: new AbortController().signal,
+    });
+
+    const page = (await adapter.execute(ctx)) as unknown as Page;
+
+    expect(page.total).toBe(30);
     expect(page.next_cursor).toBe(GOLDEN_CURSOR);
   });
 });

@@ -8,6 +8,8 @@
  */
 import { describe, expect, it } from "vitest";
 
+import { makeRegistry } from "./fixtures.ts";
+
 import {
   CallerAttribution,
   GroupPolicy,
@@ -19,7 +21,7 @@ import {
   parseCsvLine,
   parseGroups,
 } from "../src/integrations/obot.ts";
-import { Forbidden, Unauthorized } from "../src/index.ts";
+import { Unauthorized } from "../src/index.ts";
 
 const SECRET = "gateway-shared-secret";
 
@@ -85,6 +87,9 @@ describe("test_mcp_attribution.py", () => {
     // 有网关证明但没身份头，说明 Obot 那边没勾 injectObotHeaders——配置错误也要拒。
     const h = without(headers(), HDR_USER_ID);
 
+    expect(() => CallerAttribution.fromHeaders(h, { gatewaySecret: SECRET })).toThrow(
+      Unauthorized,
+    );
     expect(() => CallerAttribution.fromHeaders(h, { gatewaySecret: SECRET })).toThrow(
       /injectObotHeaders/,
     );
@@ -299,15 +304,21 @@ describe("归属层与策略层的衔接", () => {
     }
   });
 
-  it("空权限的主体在网关层会被 Forbidden 拒绝（不是抛别的错）", () => {
-    // 只是确认类型衔接：归属层不负责拒绝，拒绝发生在 policy。
-    const attribution = CallerAttribution.fromHeaders(
-      headers({ [HDR_IDP_GROUPS]: "unknown" }),
-      { gatewaySecret: SECRET },
+  it("空权限的主体连能力都发现不了（fail-closed 在注册中心生效）", () => {
+    // 归属层不负责拒绝，拒绝发生在"发现即鉴权"。这里断言的是那条链路的下游结果：
+    // 未知组 → 空权限 → registry.canDiscover 为假。原来这条只写了
+    // `expect(new Forbidden("x")).toBeInstanceOf(Forbidden)`，是同义反复。
+    const registry = makeRegistry();
+    const actor = makeBridge().resolve(
+      CallerAttribution.fromHeaders(headers({ [HDR_IDP_GROUPS]: "unknown" }), {
+        gatewaySecret: SECRET,
+      }),
     );
-    const actor = makeBridge().resolve(attribution);
 
-    expect(actor.hasPermission("erp.order.read")).toBe(false);
-    expect(new Forbidden("x")).toBeInstanceOf(Forbidden);
+    expect(actor.permissions.size).toBe(0);
+    expect(registry.discover(actor)).toEqual([]);
+    const contract = registry.latest("erp.order.search");
+    expect(contract).not.toBeNull();
+    expect(registry.canDiscover(actor, contract as never)).toBe(false);
   });
 });

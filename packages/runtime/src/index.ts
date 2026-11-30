@@ -9,6 +9,8 @@ export * from "./policy.ts";
 export * from "./adapter.ts";
 export * from "./registry.ts";
 export * from "./gateway.ts";
+// 幂等键的格式约束（D-34）：网关与 MCP schema 共用同一份定义
+export * from "./idempotency.ts";
 
 // Obot 归属头与身份桥（对应 mcp_adapter/attribution.py）
 export * from "./integrations/obot.ts";

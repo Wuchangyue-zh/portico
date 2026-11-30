@@ -1,7 +1,7 @@
 /**
  * mock-legacy 测试的共享夹具。
  *
- * 组织目录、账号、密钥与查询区间来自 @portico/test-fixtures，与
+ * 组织目录、账号、密钥与查询区间来自 @portico/runtime 的 test-support 子路径，与
  * packages/runtime/test/fixtures.ts 同一份来源（第 5 步遗留项：早先是复制两份）。
  * 这个包只补"mock 适配器 + 网关"的接线——依赖 mock 的集成测试必须放在本包，
  * 否则 runtime 会反过来依赖 @portico/mock-legacy，形成包之间的循环依赖。
@@ -13,7 +13,7 @@ import {
   SECRET,
   makeDirectory,
   makeRegistry,
-} from "@portico/test-fixtures";
+} from "@portico/runtime/test-support";
 
 import {
   AdapterRegistry,

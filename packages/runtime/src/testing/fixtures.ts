@@ -1,14 +1,18 @@
 /**
- * 仅测试与演示用的共享夹具。
+ * 仅测试与演示用的共享夹具（`@portico/runtime/test-support` 子路径导出）。
  *
- * 为什么单独成一个包：`test_p02` / `test_p04` 各拆成两半（身份层在 runtime、适配器层在
+ * 为什么需要共享：`test_p02` / `test_p04` 各拆成两半（身份层在 runtime、适配器层在
  * mock-legacy），两半必须用**同一组角色与账号**，否则"同一批测试名"就成了摆设。
- * 早先的做法是复制两份 `makeDirectory`，靠评审肉眼比对；现在抽成这个包，
- * 单一来源，改一处两边同时生效。
+ * 早先是复制两份 `makeDirectory`，靠评审肉眼比对。
+ *
+ * 为什么放在 runtime 而不是独立包：独立包会构成 workspace 环
+ * （runtime 的 devDependencies 指向它，它又依赖 runtime），pnpm 会持续告警，
+ * 拓扑排序也不确定。放进 runtime 的 `src/testing/` 后，依赖方向只剩
+ * mock-legacy → runtime 一条，环消失。
  *
  * 约束：
- *   - 只有测试和演示脚本可以依赖它（放在 devDependencies 里）；
- *   - 它依赖 runtime 与 contract，但不被任何 src/ 引用，所以不会进生产依赖图；
+ *   - 只有测试与演示脚本可以导入这个子路径，runtime 自己的 `src/` 不引用它；
+ *   - 包是 private，且它不在任何包的生产依赖里；
  *   - 只放"固定不变的对照基准"，不放断言逻辑。
  */
 import { dirname, join, resolve } from "node:path";
@@ -16,10 +20,12 @@ import { fileURLToPath } from "node:url";
 
 import { loadContracts } from "@portico/contract";
 
-import { CapabilityRegistry, Directory, IdentityProvider } from "@portico/runtime";
+import { Directory, IdentityProvider } from "../identity.ts";
+import { CapabilityRegistry } from "../registry.ts";
 
-/** packages/test-fixtures/src → packages/test-fixtures → packages → 仓库根。 */
-export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+/** packages/runtime/src/testing → src → runtime → packages → 仓库根（四层）。 */
+export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 export const EXAMPLES = join(REPO_ROOT, "specs", "examples");
 
 /** 与 poc/tests/conftest.py 的 SECRET 相同。 */

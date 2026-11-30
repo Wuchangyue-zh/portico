@@ -23,9 +23,6 @@ importers:
       '@portico/runtime':
         specifier: workspace:*
         version: link:packages/runtime
-      '@portico/test-fixtures':
-        specifier: workspace:*
-        version: link:packages/test-fixtures
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.4
@@ -60,9 +57,6 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
-      '@portico/test-fixtures':
-        specifier: workspace:*
-        version: link:../../packages/test-fixtures
 
   packages/contract:
     dependencies:
@@ -84,19 +78,6 @@ importers:
       zod:
         specifier: ^4.6.7
         version: 4.6.7
-    devDependencies:
-      '@portico/test-fixtures':
-        specifier: workspace:*
-        version: link:../test-fixtures
-
-  packages/test-fixtures:
-    dependencies:
-      '@portico/contract':
-        specifier: workspace:*
-        version: link:../contract
-      '@portico/runtime':
-        specifier: workspace:*
-        version: link:../runtime
 
 packages:
 
