@@ -10,6 +10,9 @@
  *
  * 对应 poc/tests/test_erp_pagination.py（12 项，其中参数化 4 例）。
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -23,7 +26,7 @@ import type { Actor, InvocationResult } from "@portico/runtime";
 
 import { MockCrmAdapter } from "../src/crm.ts";
 import { MockErpAdapter } from "../src/erp.ts";
-import { NOV_RANGE, makeRegistry, makeWorld } from "./fixtures.ts";
+import { NOV_RANGE, REPO_ROOT, makeRegistry, makeWorld } from "./fixtures.ts";
 
 interface Row {
   readonly order_id: string;
@@ -281,19 +284,44 @@ describe("test_erp_pagination.py", () => {
   });
 });
 
-describe("跨语言黄金向量", () => {
-  // 字面量是 33 字节，命名如实标注（早先误写成 32bytes）。
-  const GOLDEN_CURSOR_KEY = "portico-golden-cursor-key-33bytes";
+/**
+ * 从 tools/golden/expected.json 取一条向量的期望值。
+ *
+ * 常量不再手抄：期望值由 tools/golden/generate.py 从 tag poc-python-final 上的
+ * mock_erp.py 原文重算，改向量只需维护那一份数据。
+ */
+interface GoldenVector {
+  readonly name: string;
+  readonly cursor_key: string;
+  readonly next_cursor: string;
+  readonly total: number;
+  readonly row_count: number;
+  readonly last_order_id: string | null;
+  readonly regions: string[];
+}
 
+function golden(name: string): GoldenVector {
+  const document = JSON.parse(
+    readFileSync(join(REPO_ROOT, "tools", "golden", "expected.json"), "utf8"),
+  ) as { vectors: GoldenVector[] };
+  const vector = document.vectors.find((candidate) => candidate.name === name);
+  if (vector === undefined) {
+    throw new Error(`expected.json 里没有向量：${name}`);
+  }
+  return vector;
+}
+
+describe("跨语言黄金向量", () => {
   it("同一 cursor_key、同一 actor 与查询条件下，TS 生成的游标与 Python 逐字节相同", async () => {
-    // 期望值由本机 Python 生成（poc 视为参考实现，未改动）：
+    // 期望值来自 tools/golden/expected.json（由 generate.py 从 tag 上的原文重算）：
     //   MockErpAdapter(cursor_key=b"portico-golden-cursor-key-33bytes")
     //   actor = U-1001 / org-demo / region=south-china
     //   params = {start_date:2026-11-01, end_date:2026-11-22, page_size:5, status:paid}
-    // 覆盖了三件容易偏的地方：绑定摘要的规范化 JSON、游标体的键序与紧凑分隔符、
+    // 覆盖了四处容易偏的地方：绑定摘要的规范化 JSON、游标体的键序与紧凑分隔符、
     // base64url 不带填充，以及签名截断到前 16 字节。
-    const GOLDEN_CURSOR =
-      "eyJrIjpbIjIwMjYtMTEtMTAiLCJPUkQtMTA3MiJdLCJiIjoiZjc5YjFjNjZiZGQ5MjlhODI1ZjQxOTRlOGU0MTc5MDUifQ.1ctt6fAPnOSWwbDYbrA7pw";
+    const expected = golden("status_paid_page5");
+    const GOLDEN_CURSOR = expected.next_cursor;
+    const GOLDEN_CURSOR_KEY = expected.cursor_key;
 
     const { actorSouth } = makeWorld();
     const registry = makeRegistry();
@@ -311,10 +339,10 @@ describe("跨语言黄金向量", () => {
       }),
     );
 
-    // Python 侧同一次调用的观测值：total=8，本页 5 行，最后一行是 2026-11-10 / ORD-1072
-    expect(page.total).toBe(8);
-    expect(page.rows).toHaveLength(5);
-    expect(page.rows.at(-1)?.order_id).toBe("ORD-1072");
+    // 一并比对 total / 行数 / 末行，避免"游标对上了但数据不对"
+    expect(page.total).toBe(expected.total);
+    expect(page.rows).toHaveLength(expected.row_count);
+    expect(page.rows.at(-1)?.order_id).toBe(expected.last_order_id);
     expect(page.next_cursor).toBe(GOLDEN_CURSOR);
   });
 
@@ -322,19 +350,19 @@ describe("跨语言黄金向量", () => {
     // 这一次的绑定材料里 regions 是 ["south-china","中区","华东"]：
     //   - 排序必须按 Unicode 码点（Python 的 sorted），JS 默认 sort 比 UTF-16 码元；
     //   - 序列化必须不转义非 ASCII（ensure_ascii=False）。
-    // 期望值同样由本机 Python 生成。
-    const GOLDEN_CURSOR =
-      "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNjFmOTliY2Q2NzRjOTk5ZDViOTk1M2U0YjlhYjU5MzkifQ.JKtwWzN1Rs6L-tLk3Ey42g";
+    // 期望值同样来自 expected.json。
+    const expected = golden("bmp_regions_page5");
+    const GOLDEN_CURSOR = expected.next_cursor;
 
     const { actorSouth } = makeWorld();
 
     // 直连适配器：网关只会按主体范围过滤，造不出多区域的主体
-    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(GOLDEN_CURSOR_KEY) });
+    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(expected.cursor_key) });
     const ctx = new ExecutionContext({
       actor: actorSouth,
       contract: null,
       params: { start_date: "2026-11-01", end_date: "2026-11-22", page_size: 5 },
-      dataScope: { region: new Set(["south-china", "华东", "中区"]) },
+      dataScope: { region: new Set(expected.regions) },
       idempotencyKey: null,
       traceId: "trc_test",
       deadlineMs: 5000,
@@ -343,8 +371,8 @@ describe("跨语言黄金向量", () => {
 
     const page = (await adapter.execute(ctx)) as unknown as Page;
 
-    expect(page.total).toBe(30);
-    expect(page.rows).toHaveLength(5);
+    expect(page.total).toBe(expected.total);
+    expect(page.rows).toHaveLength(expected.row_count);
     expect(page.next_cursor).toBe(GOLDEN_CURSOR);
   });
 
@@ -354,12 +382,12 @@ describe("跨语言黄金向量", () => {
     // 这一条用 U+FF5E（～）与 U+1F600（😀）：
     //   码点序：U+FF5E(65374) < U+1F600(128512) → ["south-china","～","😀"]
     //   UTF-16 码元序：😀 的高位代理 0xD83D(55357) < 0xFF5E(65374) → 顺序反过来
-    // 期望值由本机 Python 生成。
-    const GOLDEN_CURSOR =
-      "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNTVkNTgxOGQ3NzVhODJiM2FkOGM4MjNhYTFiNzBlOGQifQ.fDkIwj07jOob7GIO_LRhdA";
+    // 期望值来自 expected.json。
+    const expected = golden("astral_regions_page5");
+    const GOLDEN_CURSOR = expected.next_cursor;
 
     const { actorSouth } = makeWorld();
-    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(GOLDEN_CURSOR_KEY) });
+    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(expected.cursor_key) });
     const ctx = new ExecutionContext({
       actor: actorSouth,
       contract: null,
@@ -373,7 +401,7 @@ describe("跨语言黄金向量", () => {
 
     const page = (await adapter.execute(ctx)) as unknown as Page;
 
-    expect(page.total).toBe(30);
+    expect(page.total).toBe(expected.total);
     expect(page.next_cursor).toBe(GOLDEN_CURSOR);
   });
 });
