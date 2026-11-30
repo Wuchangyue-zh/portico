@@ -16,7 +16,7 @@ import type { AuditSink, IdempotencyStore } from "@portico/runtime";
 import { PostgresAuditSink } from "./audit.ts";
 import { PostgresIdempotencyStore } from "./idempotency.ts";
 import { MigrationChecksumError, currentVersion, latestVersion, migrate } from "./migrate.ts";
-import { StorePool, isSuperuser, poolMaxFromEnv } from "./pool.ts";
+import { StorePool, isSuperuser, poolMaxFromEnv, redactConnectionError } from "./pool.ts";
 
 export type StoreEnv = Readonly<Record<string, string | undefined>>;
 
@@ -207,9 +207,12 @@ export async function openStoresFromEnv(
   } catch (error) {
     // 打不开就关掉，别把连接泄漏到进程退出之前
     await pool.close();
+    // 迁移 checksum 冲突的文案是我们自己写的，不含连接串，原样抛出
     if (error instanceof MigrationChecksumError) {
       throw error;
     }
-    throw error;
+    // 其余错误（建连失败、preflight 拒绝）在向上抛之前统一脱敏：
+    // pg 的文案里带主机与用户名，而 new URL() 的 input 属性会带整条原文（含口令）
+    throw redactConnectionError(error, env["PORTICO_DATABASE_URL"]);
   }
 }

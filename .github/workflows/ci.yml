@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 # poc/ 已在迁移第 6 步删除；参考实现保留在附注 tag poc-python-final 上。
-# 现在只剩 TypeScript 一条主线，外加一个手动触发的黄金向量校验 job。
+# 黄金向量校验在独立的 golden-vectors.yml 里（GitHub 的 paths 过滤只能在 workflow 级用）。
 jobs:
   typescript:
     name: TypeScript (node ${{ matrix.node }})

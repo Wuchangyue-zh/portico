@@ -86,6 +86,18 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       );
     });
 
+    it("§14-5 迁移版本 2（0002_purge_hardening）已应用", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      const rows = await pool.query<{ version: number; name: string }>(
+        "SELECT version, name FROM schema_migrations ORDER BY version",
+      );
+
+      expect(rows.rows.map((row) => row.version)).toEqual([1, 2]);
+      expect(rows.rows[1]?.name).toBe("purge_hardening");
+    });
+
     it("迁移是幂等的：再跑一次不报错，也不重复应用", async () => {
       if (pool === undefined) {
         throw new Error("连接池未初始化");
@@ -93,7 +105,7 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       const second = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
 
       expect(second.applied).toEqual([]);
-      expect(second.skipped).toContain(1);
+      expect(second.skipped).toEqual([1, 2]);
     });
 
     it("checksum 变了就拒绝执行", async () => {
@@ -115,6 +127,64 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       } finally {
         await pool.query("UPDATE schema_migrations SET checksum = $1 WHERE version = 1", [checksum]);
       }
+    });
+
+    it("§14-5 PUBLIC 不再能执行 purge_expired（只留给属主/显式授权角色）", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      const acl = await pool.query<{ proacl: string[] | null }>(
+        `SELECT p.proacl::text[] AS proacl
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = $1 AND p.proname = 'purge_expired'`,
+        [SCHEMA],
+      );
+      const aclText = (acl.rows[0]?.proacl ?? []).join(",");
+
+      // REVOKE 之后 ACL 里不应再有 "=X/" 这种"给 PUBLIC 的 EXECUTE"
+      expect(aclText).not.toMatch(/(^|,)=X\//);
+    });
+
+    it("§14-5 purge_expired 不删 uncertain 记录（过期也保留，等人工核对）", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      await pool.query("TRUNCATE audit_events, idempotency_records");
+
+      const store = new PostgresIdempotencyStore(pool);
+      // 起点给到 2 小时前、ttl 1 小时：expires_at 落在 1 小时前，一定已过期。
+      // 数据库与应用可能不在同一台机器上（本机实测差约 1 秒），余量要给足。
+      const expired = new Date(Date.now() - 7_200_000);
+
+      // 一条 succeeded（过期）、一条 uncertain（过期）
+      await store.claim({
+        scope: { ...SCOPE, idempotencyKey: "k-succeeded" },
+        requestDigest: "d1",
+        traceId: "trc_ok",
+        leaseMs: 60_000,
+        ttlMs: 3_600_000,
+        now: expired,
+      });
+      await store.complete({ ...SCOPE, idempotencyKey: "k-succeeded" }, { ok: true }, "trc_ok");
+
+      await store.claim({
+        scope: { ...SCOPE, idempotencyKey: "k-uncertain" },
+        requestDigest: "d2",
+        traceId: "trc_lost",
+        leaseMs: 60_000,
+        ttlMs: 3_600_000,
+        now: expired,
+      });
+      await store.markUncertain({ ...SCOPE, idempotencyKey: "k-uncertain" }, "trc_lost");
+
+      await pool.query("SELECT * FROM purge_expired()");
+
+      expect(await store.get({ ...SCOPE, idempotencyKey: "k-succeeded" })).toBeNull();
+      expect(await store.get({ ...SCOPE, idempotencyKey: "k-uncertain" })).not.toBeNull();
+      expect((await store.get({ ...SCOPE, idempotencyKey: "k-uncertain" }))?.state).toBe(
+        "uncertain",
+      );
     });
 
     it("purge_expired 按保留期删审计、按过期时间删幂等记录", async () => {
