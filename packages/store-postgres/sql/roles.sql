@@ -1,0 +1,42 @@
+-- roles.sql —— 生产部署时的角色与授权（可选步骤，**不由 pnpm db:migrate 执行**）
+--
+-- 设计 §6：开发与测试环境不建角色，直接用现有账号；角色分离留到生产部署（M4）。
+-- 这个文件是那时要跑的脚本，放在这里是为了让方案可评审、可复制。
+--
+-- 用法（用超级用户执行一次）：
+--   psql "$PORTICO_DATABASE_URL" -v schema=portico -f packages/store-postgres/sql/roles.sql
+--
+-- 三个角色：
+--   portico_owner  拥有 schema，执行迁移。只在 pnpm db:migrate 时使用
+--   portico_app    运行时连接用：审计只能 INSERT/SELECT，幂等记录可读写，无 DDL
+--   portico_maint  只能执行 portico.purge_expired()
+
+\set ON_ERROR_STOP on
+
+-- 密码用 \prompt 或 psql 变量传入，不要写进这个文件
+--   psql -v app_password=... -v maint_password=...
+\if :{?app_password}
+\else
+  \echo '需要 -v app_password=... （以及 -v maint_password=...）'
+  \quit
+\endif
+
+CREATE ROLE portico_owner LOGIN;
+CREATE ROLE portico_app   LOGIN PASSWORD :'app_password';
+CREATE ROLE portico_maint LOGIN PASSWORD :'maint_password';
+
+GRANT USAGE, CREATE ON SCHEMA :"schema" TO portico_owner;
+GRANT USAGE ON SCHEMA :"schema" TO portico_app, portico_maint;
+
+-- 运行时：审计只能追加与读取
+GRANT SELECT, INSERT ON :"schema".audit_events TO portico_app;
+-- 运行时：幂等记录需要读、占位、收尾、删除占位
+GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".idempotency_records TO portico_app;
+-- 运行时不能碰迁移记录
+REVOKE ALL ON :"schema".schema_migrations FROM portico_app;
+
+-- 清理：只给执行清理函数的权限
+GRANT EXECUTE ON FUNCTION :"schema".purge_expired() TO portico_maint;
+
+-- 迁移执行器需要读写迁移记录（由 portico_owner 执行）
+GRANT SELECT, INSERT ON :"schema".schema_migrations TO portico_owner;

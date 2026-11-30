@@ -17,7 +17,8 @@
     "demo": "node scripts/demo.ts",
     "mcp:serve": "node scripts/mcp-server.ts",
     "smoke:mcp": "node scripts/smoke-mcp.ts",
-    "mcp:forensics": "node scripts/mcp-forensics.ts"
+    "mcp:forensics": "node scripts/mcp-forensics.ts",
+    "db:migrate": "node --env-file-if-exists=.env packages/store-postgres/src/cli-migrate.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -31,6 +32,7 @@
     "@portico/contract": "workspace:*",
     "@portico/runtime": "workspace:*",
     "@portico/mock-legacy": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@portico/store-postgres": "workspace:*"
   }
 }
