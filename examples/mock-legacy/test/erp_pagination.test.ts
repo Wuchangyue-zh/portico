@@ -1,0 +1,291 @@
+/**
+ * erp.order.search 翻页游标。
+ *
+ * 翻页本身不难，难的是不让游标变成一条新的越权通道。这里每条断言对应一种
+ * "看起来只是翻页"、实际上会破坏数据隔离或结果一致性的用法：
+ *
+ *     - 换人用别人的游标
+ *     - 翻到一半换查询条件，把两次不同查询的结果拼在一起
+ *     - 篡改或伪造游标
+ *
+ * 对应 poc/tests/test_erp_pagination.py（12 项，其中参数化 4 例）。
+ */
+import { describe, expect, it } from "vitest";
+
+import {
+  AdapterRegistry,
+  Auditor,
+  LocalGateway,
+  ValidationError,
+} from "@portico/runtime";
+import type { Actor, InvocationResult } from "@portico/runtime";
+
+import { MockCrmAdapter } from "../src/crm.ts";
+import { MockErpAdapter } from "../src/erp.ts";
+import { NOV_RANGE, makeRegistry, makeWorld } from "./fixtures.ts";
+
+interface Row {
+  readonly order_id: string;
+  readonly region: string;
+}
+
+interface Page {
+  readonly rows: Row[];
+  readonly total: number;
+  readonly next_cursor: string | null;
+}
+
+function pageOf(result: InvocationResult): Page {
+  return result.result as unknown as Page;
+}
+
+const MAX_PAGES = 50;
+
+/**
+ * 逐页取完，返回 (全部行, 每页的原始 payload)。
+ * 设上限防止游标实现出错时死循环。
+ */
+async function walk(
+  gateway: LocalGateway,
+  actor: Actor,
+  params: Record<string, unknown>,
+  pageSize: number,
+): Promise<{ rows: Row[]; pages: Page[] }> {
+  const rows: Row[] = [];
+  const pages: Page[] = [];
+  let cursor: string | null = null;
+
+  for (let index = 0; index < MAX_PAGES; index += 1) {
+    const call: Record<string, unknown> = { ...params, page_size: pageSize };
+    if (cursor !== null) {
+      call["cursor"] = cursor;
+    }
+    const payload = pageOf(await gateway.invoke(actor, "erp.order.search", call));
+    pages.push(payload);
+    rows.push(...payload.rows);
+    cursor = payload.next_cursor;
+    if (cursor === null) {
+      return { rows, pages };
+    }
+  }
+
+  throw new Error("翻页超过 50 页仍未结束，游标没有向前推进");
+}
+
+describe("test_erp_pagination.py", () => {
+  it("test_paging_returns_every_row_exactly_once", async () => {
+    // 小页长逐页取完，结果必须与一次性取全完全一致：不漏、不重、顺序稳定。
+    const { gateway, actorSouth } = makeWorld();
+
+    const full = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 100 }),
+    );
+    expect(full.next_cursor, "测试数据应能一页取全，否则基准本身不可信").toBeNull();
+
+    const { rows, pages } = await walk(gateway, actorSouth, NOV_RANGE, 7);
+
+    const ids = rows.map((row) => row.order_id);
+    expect(new Set(ids).size, "翻页出现重复行").toBe(ids.length);
+    expect(ids, "翻页结果与一次性取全不一致").toEqual(full.rows.map((row) => row.order_id));
+    expect(pages.length, "页长 7 时应当产生多页，否则没有测到翻页").toBeGreaterThan(1);
+    expect(new Set(pages.map((page) => page.total)), "total 必须是范围内总数，不随页变化").toEqual(
+      new Set([full.total]),
+    );
+    expect(new Set(rows.map((row) => row.region)), "翻页过程中不得出现范围外数据").toEqual(
+      new Set(["south-china"]),
+    );
+  });
+
+  it("test_exact_fit_last_page_has_no_cursor", async () => {
+    // 总数恰好等于页长时不应返回指向空页的游标。
+    const { gateway, actorSouth } = makeWorld();
+
+    const total = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 100 }),
+    ).total;
+    const payload = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: total }),
+    );
+
+    expect(payload.rows).toHaveLength(total);
+    expect(payload.next_cursor).toBeNull();
+  });
+
+  it("test_page_size_may_change_between_pages", async () => {
+    // page_size 不参与绑定：keyset 游标与页长无关，改页长不应被拒。
+    const { gateway, actorSouth } = makeWorld();
+
+    const first = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+    );
+    const second = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", {
+        ...NOV_RANGE,
+        page_size: 9,
+        cursor: first.next_cursor,
+      }),
+    );
+
+    const firstIds = new Set(first.rows.map((row) => row.order_id));
+    expect(second.rows.some((row) => firstIds.has(row.order_id))).toBe(false);
+    expect(second.rows).toHaveLength(9);
+  });
+
+  it("test_cursor_cannot_be_used_by_another_employee", async () => {
+    // 华北销售拿到华南销售的游标：必须拒绝，而不是"接着翻"自己的数据或别人的数据。
+    const { gateway, actorSouth, actorNorth } = makeWorld();
+
+    const cursor = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+    ).next_cursor;
+    expect(cursor).not.toBeNull();
+
+    await expect(
+      gateway.invoke(actorNorth, "erp.order.search", {
+        ...NOV_RANGE,
+        page_size: 5,
+        cursor,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  const changedConditions: [string, Record<string, string>][] = [
+    ["start_date", { start_date: "2026-11-02" }],
+    ["end_date", { end_date: "2026-11-21" }],
+    ["status", { status: "paid" }],
+    ["region", { region: "south-china" }],
+  ];
+
+  it.each(changedConditions)(
+    "test_cursor_is_bound_to_query_conditions[%s]",
+    async (_label, changed) => {
+      // 翻到一半换条件，会把两次不同查询的结果拼在一起，并让 total 失去意义。
+      // region 这一条尤其要注意：从"不传 region"改成"传自己有权的 region"，
+      // 看起来没变，但查询语义已经不同，同样必须从第一页重查。
+      const { gateway, actorSouth } = makeWorld();
+
+      const cursor = pageOf(
+        await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+      ).next_cursor;
+
+      await expect(
+        gateway.invoke(actorSouth, "erp.order.search", {
+          ...NOV_RANGE,
+          ...changed,
+          page_size: 5,
+          cursor,
+        }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    },
+  );
+
+  it("test_tampered_cursor_is_rejected", async () => {
+    const { gateway, actorSouth } = makeWorld();
+
+    const cursor = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+    ).next_cursor;
+    const [body = "", signature = ""] = String(cursor).split(".");
+    const flipped = `${body.startsWith("A") ? "B" : "A"}${body.slice(1)}`;
+
+    for (const forged of [`${flipped}.${signature}`, `${body}.${"A".repeat(signature.length)}`]) {
+      await expect(
+        gateway.invoke(actorSouth, "erp.order.search", {
+          ...NOV_RANGE,
+          page_size: 5,
+          cursor: forged,
+        }),
+      ).rejects.toBeInstanceOf(ValidationError);
+    }
+  });
+
+  it("test_cursor_signed_by_another_instance_is_rejected", async () => {
+    // 密钥不同的实例签出的游标不被接受：说明签名真的在起作用，而不是格式对就放行。
+    const { gateway, actorSouth, registry } = makeWorld();
+
+    const otherAdapters = new AdapterRegistry();
+    otherAdapters.register(new MockErpAdapter({ cursorKey: Buffer.from("another-instance-key") }));
+    otherAdapters.register(new MockCrmAdapter());
+    const other = new LocalGateway(registry, otherAdapters, new Auditor());
+
+    const foreign = pageOf(
+      await other.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+    ).next_cursor;
+
+    await expect(
+      gateway.invoke(actorSouth, "erp.order.search", {
+        ...NOV_RANGE,
+        page_size: 5,
+        cursor: foreign,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it("test_malformed_cursor_is_rejected_by_schema", async () => {
+    // 格式都不对的游标在入参校验阶段就被拦下，根本不会到达适配器。
+    const { gateway, actorSouth, erp } = makeWorld();
+    const before = erp.upstreamCalls;
+
+    await expect(
+      gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, cursor: "not a cursor!" }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    expect(erp.upstreamCalls).toBe(before);
+  });
+
+  it("test_rejected_cursor_is_audited", async () => {
+    // 被拒的游标要留痕：有人拿别人的游标来试，正是审计要发现的事。
+    const { gateway, actorSouth, actorNorth } = makeWorld();
+
+    const cursor = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
+    ).next_cursor;
+
+    await expect(
+      gateway.invoke(actorNorth, "erp.order.search", { ...NOV_RANGE, page_size: 5, cursor }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    const last = gateway.auditor.events.at(-1);
+    expect(last?.actorId).toBe(actorNorth.subjectId);
+    expect(last?.capabilityId).toBe("erp.order.search");
+    expect(last?.resultStatus).toBe("failed");
+    expect(last?.reason).toBe("VALIDATION_ERROR");
+  });
+});
+
+describe("跨语言黄金向量", () => {
+  it("同一 cursor_key、同一 actor 与查询条件下，TS 生成的游标与 Python 逐字节相同", async () => {
+    // 期望值由本机 Python 生成（poc 视为参考实现，未改动）：
+    //   MockErpAdapter(cursor_key=b"portico-golden-cursor-key-32bytes")
+    //   actor = U-1001 / org-demo / region=south-china
+    //   params = {start_date:2026-11-01, end_date:2026-11-22, page_size:5, status:paid}
+    // 覆盖了三件容易偏的地方：绑定摘要的规范化 JSON、游标体的键序与紧凑分隔符、
+    // base64url 不带填充，以及签名截断到前 16 字节。
+    const GOLDEN_CURSOR =
+      "eyJrIjpbIjIwMjYtMTEtMTAiLCJPUkQtMTA3MiJdLCJiIjoiZjc5YjFjNjZiZGQ5MjlhODI1ZjQxOTRlOGU0MTc5MDUifQ.FIgSKbdLX-Vv33Msxel7xA";
+
+    const { actorSouth } = makeWorld();
+    const registry = makeRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(
+      new MockErpAdapter({ cursorKey: Buffer.from("portico-golden-cursor-key-32bytes") }),
+    );
+    adapters.register(new MockCrmAdapter());
+    const gateway = new LocalGateway(registry, adapters, new Auditor());
+
+    const page = pageOf(
+      await gateway.invoke(actorSouth, "erp.order.search", {
+        start_date: "2026-11-01",
+        end_date: "2026-11-22",
+        page_size: 5,
+        status: "paid",
+      }),
+    );
+
+    // Python 侧同一次调用的观测值：total=8，本页 5 行，最后一行是 2026-11-10 / ORD-1072
+    expect(page.total).toBe(8);
+    expect(page.rows).toHaveLength(5);
+    expect(page.rows.at(-1)?.order_id).toBe("ORD-1072");
+    expect(page.next_cursor).toBe(GOLDEN_CURSOR);
+  });
+});
