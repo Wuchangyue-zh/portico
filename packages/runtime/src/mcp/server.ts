@@ -306,6 +306,35 @@ interface ToolResponse {
   readonly error?: { readonly code: string; readonly message: string };
 }
 
+/** 结构化日志的输出口。与 http.ts 的 Logger 同形，避免循环引用所以在这里重声明。 */
+export type McpToolLogger = (line: string) => void;
+
+/**
+ * 工具层内部错误的一行日志。
+ *
+ * 只有四个字段，且**不含 message 与 stack**：那两者可能带上游数据
+ * （客户名、订单号、SQL 片段），一旦进日志就会顺着采集系统扩散。
+ * `reason` 只放构造函数名，够定位"是哪一类错误"。
+ */
+export interface McpInternalErrorEvent {
+  readonly event: "mcp.internal_error";
+  readonly reason: string;
+  readonly trace: string;
+  readonly tool: string;
+}
+
+/** 取错误的构造函数名。不用 `error.name`：子类可以改写它，`constructor.name` 更稳定。 */
+export function errorKind(error: unknown): string {
+  if (error instanceof Error) {
+    const name = (error.constructor as { name?: string } | undefined)?.name;
+    if (typeof name === "string" && name !== "") {
+      return name;
+    }
+    return "Error";
+  }
+  return typeof error;
+}
+
 function toText(payload: unknown): { type: "text"; text: string }[] {
   return [{ type: "text", text: JSON.stringify(payload, null, 2) }];
 }
@@ -320,6 +349,7 @@ async function runTool(
   extra: RequestExtraLike,
   capabilityId: string,
   args: Record<string, unknown>,
+  options: { logger?: McpToolLogger; trace: string; toolName: string },
 ): Promise<{ content: { type: "text"; text: string }[] }> {
   try {
     const actor = app.actorFromHeaders(headersFromExtra(extra));
@@ -339,8 +369,17 @@ async function runTool(
       };
       return { content: toText(payload) };
     }
-    // 非平台错误：不把内部细节回给调用方，但**确实吞掉了**——所以给调用方一个
-    // 可判断的 INTERNAL 形状，同时由 HTTP 层/调用方的日志记录（见 logMcpEvent）。
+    // 非平台错误：回给调用方的仍然只有 INTERNAL（细节不外泄），
+    // 但**必须记一行日志**——否则这类失败在服务端既无审计也无痕迹。
+    // 只记构造函数名：message 与 stack 可能带上游数据。
+    options.logger?.(
+      JSON.stringify({
+        event: "mcp.internal_error",
+        reason: errorKind(error),
+        trace: options.trace,
+        tool: options.toolName,
+      } satisfies McpInternalErrorEvent),
+    );
     const payload: ToolResponse = {
       status: "failed",
       error: { code: "INTERNAL", message: "服务内部错误" },
@@ -356,7 +395,16 @@ async function runTool(
  * `McpServer` 会把 `arguments` 交给 zod 的 `safeParse` 做类型转换与剥键（D-21）。
  */
 /* eslint-disable @typescript-eslint/no-deprecated -- 见上：绕过 zod 是 D-21 的前提 */
-export function buildMcpServer(app: PorticoMcpApp): Server {
+export interface McpServerToolsOptions {
+  /** 结构化日志（一行一个 JSON）。缺省不输出。 */
+  readonly logger?: McpToolLogger;
+  /** 本次请求的追踪号，写进工具层日志以便与 HTTP 层的行串起来。 */
+  readonly trace?: string;
+}
+
+export function buildMcpServer(app: PorticoMcpApp, options: McpServerToolsOptions = {}): Server {
+  const logger = options.logger;
+  const trace = options.trace ?? "mcp_tool";
   const server = new Server(
     { name: "portico", version: "0.0.0" },
     {
@@ -421,7 +469,11 @@ export function buildMcpServer(app: PorticoMcpApp): Server {
       };
     }
 
-    return runTool(app, extra, binding.capabilityId, args);
+    return runTool(app, extra, binding.capabilityId, args, {
+      ...(logger === undefined ? {} : { logger }),
+      trace,
+      toolName: request.params.name,
+    });
   });
 
   return server;

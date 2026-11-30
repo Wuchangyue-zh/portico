@@ -264,7 +264,9 @@ async function handleRequest(
     }
   }
 
-  const server = buildMcpServer(app);
+  // 把 logger 与本次请求的 trace 带进工具层：runTool 的内部错误要能记一行，
+  // 且与 HTTP 层的行用同一个 trace 串起来。
+  const server = buildMcpServer(app, { logger: log, trace });
   // 无状态：不生成会话 ID。exactOptionalPropertyTypes 下不能显式传 undefined。
   const transport = new StreamableHTTPServerTransport({});
 
