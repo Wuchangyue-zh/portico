@@ -352,8 +352,8 @@ describe("跨语言黄金向量", () => {
     // 上一条向量里的中/华都是 BMP 字符：UTF-16 码元序与码点序在这里完全一致，
     // 所以它**区分不出**"默认 sort()"与"码点排序"（第 5 轮评审 §2 a）。
     // 这一条用 U+FF5E（～）与 U+1F600（😀）：
-    //   码点序：U+FF5E(65534) < U+1F600(128512) → ["south-china","～","😀"]
-    //   UTF-16 码元序：😀 的高位代理 0xD83D(55357) < 0xFF5E(65534) → 顺序反过来
+    //   码点序：U+FF5E(65374) < U+1F600(128512) → ["south-china","～","😀"]
+    //   UTF-16 码元序：😀 的高位代理 0xD83D(55357) < 0xFF5E(65374) → 顺序反过来
     // 期望值由本机 Python 生成。
     const GOLDEN_CURSOR =
       "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNTVkNTgxOGQ3NzVhODJiM2FkOGM4MjNhYTFiNzBlOGQifQ.fDkIwj07jOob7GIO_LRhdA";

@@ -96,7 +96,20 @@ export function pythonStrip(text: string): string {
  *   - 引号没闭合时，读到行尾就算结束：`"unterminated,b` → 一个字段 `unterminated,b`。
  *
  * 只支持单行（Obot 的组声明不会跨行）。
+ *
+ * **引号外的 CR/LF 一律拒绝（D-29）**：Python 的 `csv.reader` 在这种输入上抛
+ * `csv.Error`（不是 PorticoError，在 Python 版里就是 500）。头值本来就不能
+ * 含 CR/LF（HTTP 不许），所以经 HTTP 不可达；但 `parseGroups` 是导出 API，
+ * 显式拒绝比让它带着换行往下走安全。比 Python 更严的一处：Python 把行尾的
+ * CR/LF 当记录终止符接受（`"a,b\r"` → `['a','b']`），这里连行尾也拒绝。
  */
+/** D-29：引号外的 CR/LF 一律拒绝。 */
+function rejectRawNewline(char: string | undefined): void {
+  if (char === "\r" || char === "\n") {
+    throw new Unauthorized("组声明里出现换行符；CSV 值必须写成单行");
+  }
+}
+
 export function parseCsvLine(line: string): string[] {
   const fields: string[] = [];
   let index = 0;
@@ -127,13 +140,15 @@ export function parseCsvLine(line: string): string[] {
     let field = "";
     if (line[index] === '"') {
       field = readQuoted();
-      // 引号闭合后到分隔符之间的内容原样接上（Python 实测："x" y → "x y"、"a"b"c → ab"c）
+      // 引号闭合后到分隔符之间的内容原样接上（Python 实测："x" y → "x y"、"a"b"c → ab"c"）
       while (index < line.length && line[index] !== ",") {
+        rejectRawNewline(line[index]);
         field += line[index] ?? "";
         index += 1;
       }
     } else {
       while (index < line.length && line[index] !== ",") {
+        rejectRawNewline(line[index]);
         field += line[index] ?? "";
         index += 1;
       }

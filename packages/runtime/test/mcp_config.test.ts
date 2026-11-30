@@ -17,6 +17,8 @@ import {
   isValidIdempotencyKey,
   readConfigFromEnv,
 } from "../src/index.ts";
+import { CapabilityContract } from "@portico/contract";
+
 import { makeDirectory, makeIdp, makeRegistry } from "./fixtures.ts";
 import { AdapterRegistry, Auditor, IdentityBridge, LocalGateway } from "../src/index.ts";
 import type { Adapter } from "../src/index.ts";
@@ -162,5 +164,28 @@ describe("夹具自检", () => {
     // 本文件用了假桥，这里确认真实夹具也接得上
     expect(makeDirectory().resolve("U-1001").subjectId).toBe("U-1001");
     expect(makeIdp().issue("U-1001")).toContain(".");
+  });
+});
+
+describe("D-34 server.ts 的二次拦截", () => {
+  it("绕过注册中心直接构造的契约也会被 inputSchemaFor 拒绝", () => {
+    // 注册中心已经拦过一次；这里保证"没走注册中心"的调用方也拦得住。
+    const raw = makeRegistry().latest("crm.customer.update_note")?.raw;
+    if (raw === undefined) {
+      throw new Error("缺少契约");
+    }
+    const contract = new CapabilityContract({
+      ...raw,
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["idempotency_key"],
+        properties: { idempotency_key: { type: "string", description: "契约里不该出现" } },
+      },
+    });
+    const app = makeApp(SECRET);
+
+    expect(() => app.inputSchemaFor(contract)).toThrow(ValidationError);
+    expect(() => app.inputSchemaFor(contract)).toThrow(/idempotency_key/);
   });
 });

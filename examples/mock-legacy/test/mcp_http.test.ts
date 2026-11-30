@@ -211,7 +211,11 @@ describe("HTTP 层的拒绝", () => {
     // 复现：new URL("//[", "http://localhost") 抛 ERR_INVALID_URL。原实现在 async
     // handler 里抛，被 void 丢掉 → unhandledRejection → Node 默认退出整个进程。
     // 一条未认证的请求就能让服务下线。
-    const server = await serve();
+    //
+    // 断言必须是"我们自己的 400"：llhttp 在协议层拒绝畸形请求时，Node 默认的
+    // clientError 也会回 "HTTP/1.1 400 Bad Request"。只查状态码区分不了两者。
+    const logs: LogSink = [];
+    const server = await serve(logs);
     const response = await sendRawRequest(
       server,
       [
@@ -224,6 +228,15 @@ describe("HTTP 层的拒绝", () => {
     );
 
     expect(response).toContain("400");
+    // 证据一：JSON-RPC 错误体的文案与自定义码来自我们自己的分支
+    expect(response).toContain("请求目标无法解析");
+    expect(response).toContain("-32600");
+    // 证据二：结构化日志记录了对应的 reason
+    const reasons = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((event) => event["event"] === "mcp.拒绝")
+      .map((event) => event["reason"]);
+    expect(reasons).toContain("invalid_request_target");
   });
 
   it("B5-1 畸形请求之后服务仍能正常响应 initialize", async () => {
@@ -716,3 +729,181 @@ async function sendRawRequest(
 
   return Buffer.concat(chunks).toString("utf8");
 }
+
+describe("list_capabilities 的 INTERNAL 也要记日志", () => {
+  it("控制工具抛非 PorticoError 时记 mcp.internal_error，且回给调用方只有 INTERNAL", async () => {
+    // runTool 已经记了；控制工具走的是 buildMcpServer 里另一段代码，
+    // 之前那段是静默的。这里锁住"两条路径都记"。
+    const logs: LogSink = [];
+    const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const brokenRegistry = {
+      discover: (): never => {
+        throw new RangeError("注册中心内部炸了：不要进日志");
+      },
+      latest: (capabilityId: string): unknown => demo.registry.latest(capabilityId),
+      canDiscover: (...args: Parameters<typeof demo.registry.canDiscover>): boolean =>
+        demo.registry.canDiscover(...args),
+    } as unknown as typeof demo.registry;
+
+    const app = new PorticoMcpApp({
+      gateway: demo.gateway,
+      registry: brokenRegistry,
+      bridge: demo.bridge,
+      gatewaySecret: SECRET,
+    });
+    const server = await startMcpServer({
+      app,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+      logger: (line: string): void => {
+        logs.push(line);
+      },
+    });
+    running.push(server);
+
+    const client = new Client({ name: "ctl-internal", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({ name: "list_capabilities", arguments: {} });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        error: { code: string; message: string };
+      };
+
+      expect(payload.status).toBe("failed");
+      expect(payload.error.code).toBe("INTERNAL");
+      expect(payload.error.message).toBe("服务内部错误");
+      expect(JSON.stringify(payload)).not.toContain("注册中心内部炸了");
+    } finally {
+      await client.close();
+    }
+
+    const internal = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((event) => event["event"] === "mcp.internal_error");
+    expect(internal, `没有记录内部错误日志，实际日志：${JSON.stringify(logs)}`).toBeDefined();
+    expect(internal?.["reason"]).toBe("RangeError");
+    expect(internal?.["tool"]).toBe("list_capabilities");
+    expect(logs.join("\n")).not.toContain("注册中心内部炸了");
+  });
+});
+
+describe("logger 抛错不能影响请求", () => {
+  it("注入的 logger 每次调用都抛，工具调用照常成功", async () => {
+    // logger 是调用方注入的；它抛错的话，如果没有 try/catch，
+    // 异常会顺着 logMcpEvent → handleRequest → 外层 .catch 走，
+    // 把一次成功的调用变成 500（甚至重新引入 B5-1 那类未处理拒绝）。
+    const app = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const server = await startMcpServer({
+      app,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+      logger: (): void => {
+        throw new Error("logger 自己坏了");
+      },
+    });
+    running.push(server);
+
+    const client = new Client({ name: "bad-logger", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+      });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        result: { rows: { region: string }[] };
+      };
+
+      expect(payload.status).toBe("succeeded");
+      expect(new Set(payload.result.rows.map((row) => row.region))).toEqual(
+        new Set(["south-china"]),
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("logger 抛错时，被拒绝的请求仍然拿到正确的错误码", async () => {
+    const app = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const server = await startMcpServer({
+      app,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+      logger: (): void => {
+        throw new Error("logger 自己坏了");
+      },
+    });
+    running.push(server);
+
+    // 401 路径也写日志，同样不能被 logger 拖垮
+    const response = await post(server.url, JSON.stringify(INITIALIZE), {});
+    expect(response.status).toBe(401);
+  });
+});
+
+describe("D-21 tools/list 的 schema 经线路与契约原文一致", () => {
+  it("经真实 SDK 客户端拿回的 input_schema 等于契约原文（只读能力不改写）", async () => {
+    // 这一条补上第 5 轮 §2 e 指出的缺口：原来只有"内存里自己和自己比"，
+    // 没有经过 tools/list 这条线路。
+    const server = await serve();
+    const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const contract = demo.registry.latest("erp.order.search");
+    if (contract === null) {
+      throw new Error("缺少契约");
+    }
+
+    const client = new Client({ name: "schema-wire", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const tools = await client.listTools();
+      const tool = tools.tools.find((candidate) => candidate.name === "erp_order_search");
+      expect(tool).toBeDefined();
+
+      // 经过 JSON 线路之后逐字段相等（normalize 掉 undefined 之类的内存差异）
+      expect(tool?.inputSchema).toEqual(
+        JSON.parse(JSON.stringify(contract.inputSchema)) as Record<string, unknown>,
+      );
+      // 只读能力不注入幂等键
+      const properties = (tool?.inputSchema.properties ?? {}) as Record<string, unknown>;
+      expect(Object.hasOwn(properties, "idempotency_key")).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("有副作用的能力经线路拿回的 schema 带幂等键约束", async () => {
+    const server = await serve();
+    const client = new Client({ name: "schema-wire", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const tools = await client.listTools();
+      const tool = tools.tools.find((candidate) => candidate.name === "crm_customer_update_note");
+      const properties = (tool?.inputSchema.properties ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      const key = properties["idempotency_key"];
+
+      expect(key?.["minLength"]).toBe(1);
+      expect(key?.["maxLength"]).toBe(128);
+      expect(key?.["pattern"]).toBe("^[A-Za-z0-9._:-]+$");
+    } finally {
+      await client.close();
+    }
+  });
+});
