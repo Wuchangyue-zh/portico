@@ -71,14 +71,14 @@ describe("preflight：连上库之后的检查", () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it("库里的版本比代码新：告警但不阻止启动", async () => {
-    const result = await preflight(fakePool(99), {
-      schema: "portico",
-      env: {},
-      probeSuperuser: () => Promise.resolve(false),
-    });
-
-    expect(result.warnings.join()).toContain("高于本进程支持的版本");
+  it("库里的版本比代码新：拒绝启动（§14 第 1 条：代码不认识新的表结构）", async () => {
+    await expect(
+      preflight(fakePool(99), {
+        schema: "portico",
+        env: {},
+        probeSuperuser: () => Promise.resolve(false),
+      }),
+    ).rejects.toThrow(/高于本进程支持的版本/);
   });
 
   it("开发环境下超级用户只告警", async () => {
@@ -100,5 +100,51 @@ describe("preflight：连上库之后的检查", () => {
         probeSuperuser: () => Promise.resolve(true),
       }),
     ).rejects.toThrow(/超级用户/);
+  });
+});
+
+describe("C-1 生产环境的超级用户检查与迁移版本无关", () => {
+  it("库版本高于代码 + production + 超级用户：拒绝启动", async () => {
+    // 第 7 轮复核 C-1：原来 actual > expected 的分支直接 return，
+    // 完全跳过了超级用户检查。滚动升级时代码比库旧，正是最常见的生产场景。
+    await expect(
+      preflight(fakePool(99), {
+        schema: "portico",
+        env: { PORTICO_ENV: "production" },
+        probeSuperuser: () => Promise.resolve(true),
+      }),
+    ).rejects.toThrow(/超级用户/);
+  });
+
+  it("库版本高于代码 + 非超级用户：同样拒绝启动（版本本身就不该放行）", async () => {
+    await expect(
+      preflight(fakePool(99), {
+        schema: "portico",
+        env: { PORTICO_ENV: "production" },
+        probeSuperuser: () => Promise.resolve(false),
+      }),
+    ).rejects.toThrow(/高于本进程支持的版本/);
+  });
+
+  it("库版本高于代码 + 开发环境 + 超级用户：也拒绝启动（先撞版本检查）", async () => {
+    await expect(
+      preflight(fakePool(99), {
+        schema: "portico",
+        env: {},
+        probeSuperuser: () => Promise.resolve(true),
+      }),
+    ).rejects.toThrow(/高于本进程支持的版本/);
+  });
+
+  it("库版本落后时也要检查超级用户（生产环境直接被拒）", async () => {
+    // 版本落后本来就拒绝启动；这里确认拒绝原因不会被"版本落后"掩盖成一个
+    // 无关的通过——两种原因都必须出现在拒绝信息里。
+    await expect(
+      preflight(fakePool(0), {
+        schema: "portico",
+        env: { PORTICO_ENV: "production" },
+        probeSuperuser: () => Promise.resolve(true),
+      }),
+    ).rejects.toThrow(/迁移|pnpm db:migrate/);
   });
 });

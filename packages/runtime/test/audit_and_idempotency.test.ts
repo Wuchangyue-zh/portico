@@ -143,28 +143,56 @@ describe("MemoryIdempotencyStore", () => {
     expect(await store.get({ ...SCOPE, actorId: "U-1002" })).not.toBeNull();
   });
 
-  it("complete 保存响应，release 删除占位，markUncertain 不再返回响应", async () => {
+  it("complete 保存响应", async () => {
     const store = new MemoryIdempotencyStore();
     await store.claim(claimInput);
-    await store.complete(SCOPE, { new_version: 4 });
+    expect(await store.complete(SCOPE, { new_version: 4 }, "trc_first")).toBe(true);
 
     const done = await store.get(SCOPE);
     expect(done?.state).toBe("succeeded");
     expect(done?.response).toEqual({ new_version: 4 });
-
-    await store.markUncertain(SCOPE);
-    const uncertain = await store.get(SCOPE);
-    expect(uncertain?.state).toBe("uncertain");
-    expect(uncertain?.response).toBeNull();
-
-    await store.release(SCOPE);
-    expect(await store.get(SCOPE)).toBeNull();
   });
 
-  it("对不存在的记录 complete 会抛错（不能悄悄当成功）", async () => {
+  it("release 删除 in_progress 的占位；已 succeeded 的不删（C-2）", async () => {
+    const store = new MemoryIdempotencyStore();
+    await store.claim(claimInput);
+    expect(await store.release(SCOPE, "trc_first")).toBe(true);
+    expect(await store.get(SCOPE)).toBeNull();
+
+    // 已完成的记录不能被 release 抹掉：那是"业务失败才删占位"的语义
+    await store.claim(claimInput);
+    await store.complete(SCOPE, { new_version: 4 }, "trc_first");
+    expect(await store.release(SCOPE, "trc_first")).toBe(false);
+    expect((await store.get(SCOPE))?.state).toBe("succeeded");
+  });
+
+  it("C-2 succeeded 是终态：markUncertain / complete 都改不动它", async () => {
+    const store = new MemoryIdempotencyStore();
+    await store.claim(claimInput);
+    await store.complete(SCOPE, { new_version: 4 }, "trc_first");
+
+    expect(await store.markUncertain(SCOPE, "trc_first")).toBe(false);
+
+    const after = await store.get(SCOPE);
+    expect(after?.state).toBe("succeeded");
+    expect(after?.response).toEqual({ new_version: 4 });
+  });
+
+  it("对不存在的记录 complete 返回 false（不抛错，也不当成功）", async () => {
     const store = new MemoryIdempotencyStore();
 
-    await expect(store.complete(SCOPE, {})).rejects.toThrow(/不存在/);
+    expect(await store.complete(SCOPE, {}, "trc_x")).toBe(false);
+  });
+
+  it("C-2 收尾必须匹配本次占位的 trace", async () => {
+    const store = new MemoryIdempotencyStore();
+    await store.claim(claimInput);
+
+    expect(await store.complete(SCOPE, {}, "trc_other")).toBe(false);
+    expect((await store.get(SCOPE))?.state).toBe("in_progress");
+
+    expect(await store.complete(SCOPE, {}, "trc_first")).toBe(true);
+    expect((await store.get(SCOPE))?.state).toBe("succeeded");
   });
 
   it("leaseExpired 只在 in_progress 且超过 lockedUntil 时为真", async () => {
@@ -174,7 +202,7 @@ describe("MemoryIdempotencyStore", () => {
     expect(leaseExpired(claimed.record, new Date("2026-11-30T00:00:30Z"))).toBe(false);
     expect(leaseExpired(claimed.record, new Date("2026-11-30T00:01:01Z"))).toBe(true);
 
-    await store.complete(SCOPE, {});
+    await store.complete(SCOPE, {}, "trc_first");
     const done = await store.get(SCOPE);
     if (done === null) {
       throw new Error("complete 之后应该还有记录");

@@ -25,7 +25,10 @@ import {
   ValidationError,
   canonicalDigest,
   memoryEvents,
+  AuditUnavailable,
   type Actor,
+  type AuditEvent,
+  type AuditQuery,
   type AuditRecordInput,
   type AuditSink,
 } from "../src/index.ts";
@@ -128,6 +131,42 @@ class FailingAuditSink implements AuditSink {
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
   async list(): Promise<never[]> {
     return [];
+  }
+}
+
+/**
+ * 前 `failFromCall - 1` 次正常、之后失败，且可以恢复。
+ *
+ * 用来精确地让"outcome 审计"失败而不影响前面的 attempt 审计。
+ */
+class FlakyAuditSink implements AuditSink {
+  readonly #inner = new MemoryAuditSink();
+  readonly #failFromCall: number;
+  #calls = 0;
+  #failing = true;
+
+  constructor(options: { failFromCall: number }) {
+    this.#failFromCall = options.failFromCall;
+  }
+
+  record(input: AuditRecordInput): Promise<AuditEvent> {
+    this.#calls += 1;
+    if (this.#failing && this.#calls >= this.#failFromCall) {
+      return Promise.reject(new Error("审计库不可用"));
+    }
+    return this.#inner.record(input);
+  }
+
+  findByTrace(traceId: string): Promise<AuditEvent[]> {
+    return this.#inner.findByTrace(traceId);
+  }
+
+  list(query?: AuditQuery): Promise<AuditEvent[]> {
+    return this.#inner.list(query);
+  }
+
+  recover(): void {
+    this.#failing = false;
   }
 }
 
@@ -318,8 +357,15 @@ describe("§8-6 审计写不进去时请求被拒绝", () => {
       .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "audit-fail-1" })
       .catch((caught: unknown) => caught);
 
-    expect(error).toBeInstanceOf(UpstreamUnavailable);
-    expect((error as Error).message).toContain("审计写入失败");
+    // 语义变更（§14 第 3 条）：审计失败统一用 AUDIT_UNAVAILABLE，
+    // 并在 details 里告诉调用方"没有执行、可以用同一个键重试"。
+    expect(error).toBeInstanceOf(AuditUnavailable);
+    if (!(error instanceof AuditUnavailable)) {
+      throw new Error("应当是 AuditUnavailable");
+    }
+    expect(error.message).toContain("审计写入失败");
+    expect(error.details["executed"]).toBe(false);
+    expect(error.details["retry_with_same_key"]).toBe(true);
     expect(adapter.calls).toBe(0);
 
     // 占位已释放：换一个能写审计的 sink 也不能"捡到"这条记录
@@ -341,9 +387,11 @@ describe("§8-6 审计写不进去时请求被拒绝", () => {
       .invoke(actor, ERP_ID, NOV_RANGE)
       .catch((caught: unknown) => caught);
 
-    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect(error).toBeInstanceOf(AuditUnavailable);
     expect((error as Error).message).toContain("审计写入失败");
-    // 只读操作没有占位，适配器是执行了的；但结果被扣住没有返回
+    // 只读操作没有占位，适配器是执行了的；但结果被扣住没有返回。
+    // 只读没有"重试取回"的问题（不产生副作用），details 仍标 retry_with_same_key
+    // 是为了让调用方的重试逻辑统一。
     expect(adapter.calls).toBe(1);
   });
 
@@ -509,5 +557,190 @@ describe("Auditor 兼容名仍然可用", () => {
     const auditor = new Auditor();
     expect(auditor).toBeInstanceOf(MemoryAuditSink);
     expect(auditor.events).toEqual([]);
+  });
+});
+
+describe("C-3 写操作收尾失败", () => {
+  it("complete() 失败：尽力标 uncertain、写 outcome 审计、返回 UpstreamUnavailable（结果未知）", async () => {
+    const adapter = new CountingAdapter("adapter://crm/rest-v1");
+    const audit = new MemoryAuditSink();
+    // 只让 complete 失败：其余方法照常
+    const store = new MemoryIdempotencyStore();
+    store.complete = (): Promise<boolean> => Promise.reject(new Error("写幂等记录失败"));
+
+    const registry = defaultRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, audit, store);
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    const error = await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "complete-fail-1" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect((error as Error).message).toContain("结果未知");
+
+    // 适配器执行了一次（真的写了），但结果没有返回
+    expect(adapter.calls).toBe(1);
+
+    // 记录被尽力标成 uncertain：之后的重放不会重新执行
+    const record = await store.get({
+      orgId: actor.orgId,
+      actorId: actor.subjectId,
+      capabilityId: CRM_ID,
+      idempotencyKey: "complete-fail-1",
+    });
+    expect(record?.state).toBe("uncertain");
+
+    // 有 outcome 审计，reason 为 UPSTREAM_UNAVAILABLE
+    const outcomes = memoryEvents(audit).filter((event) => event.phase === "outcome");
+    expect(outcomes.at(-1)?.reason).toBe("UPSTREAM_UNAVAILABLE");
+    expect(outcomes.at(-1)?.resultStatus).toBe("failed");
+
+    // 重放：不再执行
+    const replay = await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "complete-fail-1" })
+      .catch((caught: unknown) => caught);
+    expect(replay).toBeInstanceOf(UpstreamUnavailable);
+    expect(adapter.calls).toBe(1);
+
+  });
+
+  it("记录已 succeeded 但 outcome 审计失败：返回 AUDIT_UNAVAILABLE，提示用同一个键重试", async () => {
+    const adapter = new CountingAdapter("adapter://crm/rest-v1");
+    // 只让"第二次以后的 record"失败：第一次是 attempt，第二次是 outcome
+    const audit = new FlakyAuditSink({ failFromCall: 2 });
+    const registry = defaultRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, audit, new MemoryIdempotencyStore());
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    const error = await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "outcome-fail-1" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(AuditUnavailable);
+    if (!(error instanceof AuditUnavailable)) {
+      throw new Error("应当是 AuditUnavailable");
+    }
+    expect(error.code).toBe("AUDIT_UNAVAILABLE");
+    // 关键：details 必须告诉调用方"已经执行过，用同一个键重试"
+    expect(error.details["executed"]).toBe(true);
+    expect(error.details["retry_with_same_key"]).toBe(true);
+
+    // 适配器只执行了一次
+    expect(adapter.calls).toBe(1);
+  });
+
+  it("outcome 审计失败后用同一个键重试：取回结果，适配器仍只调用 1 次", async () => {
+    const adapter = new CountingAdapter("adapter://crm/rest-v1");
+    const audit = new FlakyAuditSink({ failFromCall: 2 });
+    const registry = defaultRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, audit, new MemoryIdempotencyStore());
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "outcome-retry-1" })
+      .catch((caught: unknown) => caught);
+
+    // 恢复审计，用同一个键重试
+    audit.recover();
+    const replay = await gateway.invoke(actor, CRM_ID, NOTE, { idempotencyKey: "outcome-retry-1" });
+
+    expect(replay.status).toBe("succeeded");
+    expect(replay.result["new_version"]).toBe(4);
+    // 一次成功重放，绝不重新执行适配器
+    expect(adapter.calls).toBe(1);
+  });
+});
+
+describe("M-4 policy 层拒绝 + 审计失败", () => {
+  it("越区访问被 policy 拒绝，即使审计写不进去也仍然抛 Forbidden，并记 audit.write_failed", async () => {
+    // 走 policy 分支：U-1001 有 erp.order.read，但显式请求 north-china
+    const adapter = new CountingAdapter("adapter://erp/rest-v2");
+    const logs: string[] = [];
+    const audit = new FailingAuditSink();
+    const registry = defaultRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, audit, new MemoryIdempotencyStore(), {
+      logger: (line: string): void => {
+        logs.push(line);
+      },
+    });
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    const error = await gateway
+      .invoke(actor, ERP_ID, { ...NOV_RANGE, region: "north-china" })
+      .catch((caught: unknown) => caught);
+
+    // 仍然是 Forbidden，而不是 INTERNAL 或审计库的原始错误
+    expect(error).toBeInstanceOf(Forbidden);
+    expect((error as Error).message).toContain("超出授权范围");
+    expect(adapter.calls).toBe(0);
+
+    // 日志里有一条 audit.write_failed
+    const failed = logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((event) => event["event"] === "audit.write_failed");
+    expect(failed.length).toBeGreaterThan(0);
+    expect(failed[0]?.["trace"]).toBeDefined();
+    // 日志里不含审计库的错误细节
+    expect(logs.join("\n")).not.toContain("审计库不可用");
+  });
+});
+
+describe("C-2 租约过期的 in_progress → UPSTREAM_UNAVAILABLE，不重新执行", () => {
+  it("快照已过期：网关把它落成 uncertain 并拒绝，适配器只调 1 次", async () => {
+    const adapter = new CountingAdapter("adapter://crm/rest-v1");
+    // 直接把一个"租约已过期"的记录塞进 store，模拟执行者失联
+    const store = new MemoryIdempotencyStore();
+    const now = new Date(Date.now() - 3_600_000);
+    await store.claim({
+      scope: {
+        orgId: "org-demo",
+        actorId: "U-1001",
+        capabilityId: CRM_ID,
+        idempotencyKey: "lease-expired-1",
+      },
+      requestDigest: canonicalDigest(NOTE),
+      traceId: "trc_lost",
+      leaseMs: 60_000,
+      ttlMs: 24 * 60 * 60 * 1000,
+      now,
+    });
+
+    const registry = defaultRegistry();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, new MemoryAuditSink(), store);
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    const error = await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "lease-expired-1" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect((error as Error).message).toContain("结果未知");
+    // 关键：适配器一次都没被调用
+    expect(adapter.calls).toBe(0);
+
+    // 记录已落成 uncertain，再次重放也不会执行
+    const record = await store.get({
+      orgId: actor.orgId,
+      actorId: actor.subjectId,
+      capabilityId: CRM_ID,
+      idempotencyKey: "lease-expired-1",
+    });
+    expect(record?.state).toBe("uncertain");
+
+    await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "lease-expired-1" })
+      .catch((caught: unknown) => caught);
+    expect(adapter.calls).toBe(0);
   });
 });

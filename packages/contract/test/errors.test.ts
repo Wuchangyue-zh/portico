@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   ERROR_CODES,
+  AuditUnavailable,
   Forbidden,
   IdempotencyConflict,
   InvalidContract,
@@ -29,6 +30,12 @@ interface ErrorCase {
 
 const CASES: readonly ErrorCase[] = [
   { label: "PorticoError", error: new PorticoError("x"), code: "INTERNAL", httpStatus: 500 },
+  {
+    label: "AuditUnavailable",
+    error: new AuditUnavailable("x"),
+    code: "AUDIT_UNAVAILABLE",
+    httpStatus: 503,
+  },
   { label: "Unauthorized", error: new Unauthorized("x"), code: "UNAUTHORIZED", httpStatus: 401 },
   { label: "Forbidden", error: new Forbidden("x"), code: "FORBIDDEN", httpStatus: 403 },
   {

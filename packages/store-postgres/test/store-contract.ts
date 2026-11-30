@@ -161,31 +161,88 @@ export function runIdempotencySuite(
       expect(await fixture.idempotency.get({ ...SCOPE, actorId: "U-1002" })).not.toBeNull();
     });
 
-    it("complete 保存响应，release 删除占位，markUncertain 清空响应", async () => {
+    it("complete 保存响应；release 只删 in_progress 的占位", async () => {
       const fixture = await makeFixture();
       await fixture.reset();
 
       await fixture.idempotency.claim(claimInput);
-      await fixture.idempotency.complete(SCOPE, { new_version: 4 });
+      await fixture.idempotency.complete(SCOPE, { new_version: 4 }, "trc_first");
 
       const done = await fixture.idempotency.get(SCOPE);
       expect(done?.state).toBe("succeeded");
       expect(done?.response).toEqual({ new_version: 4 });
 
-      await fixture.idempotency.markUncertain(SCOPE);
-      const uncertain = await fixture.idempotency.get(SCOPE);
-      expect(uncertain?.state).toBe("uncertain");
-      expect(uncertain?.response).toBeNull();
+      // C-2：succeeded 是终态，release 不能把它抹掉
+      expect(await fixture.idempotency.release(SCOPE, "trc_first")).toBe(false);
+      expect((await fixture.idempotency.get(SCOPE))?.state).toBe("succeeded");
 
-      await fixture.idempotency.release(SCOPE);
+      // 未收尾的占位才能被 release
+      await fixture.reset();
+      await fixture.idempotency.claim({ ...claimInput, traceId: "trc_release" });
+      expect(await fixture.idempotency.release(SCOPE, "trc_release")).toBe(true);
       expect(await fixture.idempotency.get(SCOPE)).toBeNull();
+    });
+
+    it("C-2 succeeded 是终态：markUncertain 不能把它改回去（旧快照覆盖已完成结果）", async () => {
+      // 第 7 轮复核的竞态：请求 A 慢慢执行完了、记录已是 succeeded；
+      // 持有旧快照（in_progress）的请求 B 这时调 markUncertain。
+      // 旧实现会把 succeeded 改成 uncertain 并清掉 response，真实结果就丢了。
+      const fixture = await makeFixture();
+      await fixture.reset();
+
+      await fixture.idempotency.claim(claimInput);
+      await fixture.idempotency.complete(SCOPE, { new_version: 4 }, "trc_first");
+
+      await fixture.idempotency.markUncertain(SCOPE, "trc_first");
+
+      const after = await fixture.idempotency.get(SCOPE);
+      expect(after?.state).toBe("succeeded");
+      expect(after?.response).toEqual({ new_version: 4 });
+    });
+
+    it("C-2 complete 只能作用于 in_progress：已是 uncertain 时不会被覆盖成 succeeded", async () => {
+      const fixture = await makeFixture();
+      await fixture.reset();
+
+      await fixture.idempotency.claim(claimInput);
+      await fixture.idempotency.markUncertain(SCOPE, "trc_first");
+      expect((await fixture.idempotency.get(SCOPE))?.state).toBe("uncertain");
+
+      await expect(
+        fixture.idempotency.complete(SCOPE, { new_version: 4 }, "trc_first"),
+      ).resolves.toBe(false);
+      const after = await fixture.idempotency.get(SCOPE);
+      expect(after?.state).toBe("uncertain");
+      expect(after?.response).toBeNull();
+    });
+
+    it("C-2 收尾必须匹配本次占位的 trace：旧 trace 不能改写别人的记录", async () => {
+      // 同一个人、同一个能力、同一个键，但记录已经被"新的一次占位"接管
+      // （例如 24 小时后 purge 再重建）。旧 trace 的收尾不能生效。
+      const fixture = await makeFixture();
+      await fixture.reset();
+
+      const first = await fixture.idempotency.claim({ ...claimInput, traceId: "trc_old" });
+      expect(first.kind).toBe("claimed");
+      expect(await fixture.idempotency.release(SCOPE, "trc_old")).toBe(true);
+
+      const second = await fixture.idempotency.claim({ ...claimInput, traceId: "trc_new" });
+      expect(second.kind).toBe("claimed");
+
+      // 用旧 trace 的收尾：不该生效
+      await fixture.idempotency.complete({ ...SCOPE }, { new_version: 4 }, "trc_old");
+
+      const after = await fixture.idempotency.get(SCOPE);
+      expect(after?.state).toBe("in_progress");
+      expect(after?.response).toBeNull();
+      expect(after?.traceId).toBe("trc_new");
     });
 
     it("对不存在的记录 complete 会抛错", async () => {
       const fixture = await makeFixture();
       await fixture.reset();
 
-      await expect(fixture.idempotency.complete(SCOPE, {})).rejects.toThrow(/不存在/);
+      await expect(fixture.idempotency.complete(SCOPE, {}, "trc_first")).resolves.toBe(false);
     });
 
     it("并发占位：同时发 8 个同键请求，只有一个 claimed", async () => {
