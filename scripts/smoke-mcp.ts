@@ -71,13 +71,46 @@ async function withSession<T>(
   }
 }
 
+/**
+ * 整体时限。SDK 每个请求有 60s 上限，但没有"整个 smoke"的上限：
+ * 一个卡住的调用会让 CI 一直等到 job 的 timeout-minutes，期间看不出卡在哪一步。
+ * 可用 PORTICO_SMOKE_TIMEOUT_MS 覆盖（测试用）。
+ */
+const DEFAULT_TIMEOUT_MS = 60_000;
+
+function timeoutMsFromEnv(): number {
+  const raw = process.env["PORTICO_SMOKE_TIMEOUT_MS"];
+  if (raw === undefined || raw === "") {
+    return DEFAULT_TIMEOUT_MS;
+  }
+  const value = Number(raw);
+  // 非法值不回退到默认：静默改时限会让"为什么这条没超时"变成谜
+  return Number.isInteger(value) && value > 0 ? value : DEFAULT_TIMEOUT_MS;
+}
+
+/** 超时哨兵：与其它错误区分开，只有它走"smoke 超时"那条分支。 */
+class SmokeTimeout extends Error {
+  constructor() {
+    super("smoke 超时");
+    this.name = "SmokeTimeout";
+  }
+}
+
 const app = createDemoApp({ gatewaySecret: SECRET, orgId: ORG_ID });
 const server = await startMcpServer({
   app,
   config: { gatewaySecret: SECRET, orgId: ORG_ID, host: "127.0.0.1", port: 0 },
 });
 
-try {
+const TIMEOUT_MS = timeoutMsFromEnv();
+// AbortSignal.timeout 负责计时；它自己不中断 SDK 的请求，所以超时后靠
+// 关闭服务（close 会 closeAllConnections）把在途连接掐掉。
+const deadline = AbortSignal.timeout(TIMEOUT_MS);
+// 用对象属性而不是 let 布尔：赋值发生在回调里，TS 的控制流分析会把 let 当成
+// "此处恒为 false"，lint 的 no-unnecessary-condition 会据此判掉下面的分支。
+const state = { timedOut: false };
+
+async function runChecks(): Promise<void> {
   console.log(`服务已启动：${server.url}`);
 
   // ---- 1. 握手 + 工具列表 ----
@@ -158,12 +191,40 @@ try {
     console.log(`[6] 伪造身份（无网关密钥）→ HTTP ${String(status)} 拒绝`);
     check(status === 401, `伪造身份未被 401 拒绝，实际：${String(status)}`);
   }
+}
+
+try {
+  await Promise.race([
+    runChecks(),
+    new Promise<never>((_resolve, reject) => {
+      deadline.addEventListener(
+        "abort",
+        () => {
+          state.timedOut = true;
+          reject(new SmokeTimeout());
+        },
+        { once: true },
+      );
+    }),
+  ]);
+} catch (error) {
+  if (error instanceof SmokeTimeout) {
+    // 不打印堆栈：超时要的是一句话结论
+    console.error(`smoke 超时（超过 ${String(TIMEOUT_MS)}ms）`);
+  } else {
+    // 其它异常照常抛出，别把真实故障藏成"超时"
+    throw error;
+  }
 } finally {
+  // 无论成功、失败还是超时，服务都要关掉：close 内部会 closeAllConnections，
+  // 这样进程能自己退出，CI 不会留孤儿进程。
   await server.close();
 }
 
 console.log();
-if (failures.length > 0) {
+if (state.timedOut) {
+  process.exitCode = 1;
+} else if (failures.length > 0) {
   console.error("失败：");
   for (const failure of failures) {
     console.error("  -", failure);
