@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import {
   AdapterRegistry,
   Auditor,
+  ExecutionContext,
   LocalGateway,
   ValidationError,
 } from "@portico/runtime";
@@ -40,6 +41,9 @@ function pageOf(result: InvocationResult): Page {
 }
 
 const MAX_PAGES = 50;
+
+/** 与 erp.ts 的 CURSOR_ERROR 同一句的特征片段（不 import，避免把实现细节暴露给测试）。 */
+const CURSOR_ERROR_FRAGMENT = "游标无效或与本次查询条件不匹配";
 
 /**
  * 逐页取完，返回 (全部行, 每页的原始 payload)。
@@ -167,15 +171,22 @@ describe("test_erp_pagination.py", () => {
       const cursor = pageOf(
         await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
       ).next_cursor;
+      // 先确认游标真的存在：否则下面拿 null 去调，会因为"没有游标"而报别的错，
+      // 用例看着绿，其实根本没测到绑定。
+      expect(cursor).not.toBeNull();
 
-      await expect(
-        gateway.invoke(actorSouth, "erp.order.search", {
+      const error = await gateway
+        .invoke(actorSouth, "erp.order.search", {
           ...NOV_RANGE,
           ...changed,
           page_size: 5,
           cursor,
-        }),
-      ).rejects.toBeInstanceOf(ValidationError);
+        })
+        .catch((cause: unknown) => cause);
+
+      expect(error).toBeInstanceOf(ValidationError);
+      // 必须是"游标与条件不匹配"，不是别的校验失败（例如 page_size 越界）
+      expect((error as Error).message).toContain(CURSOR_ERROR_FRAGMENT);
     },
   );
 
@@ -185,17 +196,22 @@ describe("test_erp_pagination.py", () => {
     const cursor = pageOf(
       await gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
     ).next_cursor;
+    expect(cursor).not.toBeNull();
+
     const [body = "", signature = ""] = String(cursor).split(".");
     const flipped = `${body.startsWith("A") ? "B" : "A"}${body.slice(1)}`;
 
     for (const forged of [`${flipped}.${signature}`, `${body}.${"A".repeat(signature.length)}`]) {
-      await expect(
-        gateway.invoke(actorSouth, "erp.order.search", {
+      const error = await gateway
+        .invoke(actorSouth, "erp.order.search", {
           ...NOV_RANGE,
           page_size: 5,
           cursor: forged,
-        }),
-      ).rejects.toBeInstanceOf(ValidationError);
+        })
+        .catch((cause: unknown) => cause);
+
+      expect(error).toBeInstanceOf(ValidationError);
+      expect((error as Error).message).toContain(CURSOR_ERROR_FRAGMENT);
     }
   });
 
@@ -211,26 +227,38 @@ describe("test_erp_pagination.py", () => {
     const foreign = pageOf(
       await other.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, page_size: 5 }),
     ).next_cursor;
+    expect(foreign).not.toBeNull();
 
-    await expect(
-      gateway.invoke(actorSouth, "erp.order.search", {
+    const error = await gateway
+      .invoke(actorSouth, "erp.order.search", {
         ...NOV_RANGE,
         page_size: 5,
         cursor: foreign,
-      }),
-    ).rejects.toBeInstanceOf(ValidationError);
+      })
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as Error).message).toContain(CURSOR_ERROR_FRAGMENT);
   });
 
   it("test_malformed_cursor_is_rejected_by_schema", async () => {
     // 格式都不对的游标在入参校验阶段就被拦下，根本不会到达适配器。
+    // 与上面几条的区别：这里的 message 来自 Ajv，**不能**是 CURSOR_ERROR——
+    // 一旦变成 CURSOR_ERROR，说明游标已经穿过 schema 到了适配器，那条防线就漏了。
     const { gateway, actorSouth, erp } = makeWorld();
     const before = erp.upstreamCalls;
+    const auditBefore = gateway.auditor.events.length;
 
-    await expect(
-      gateway.invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, cursor: "not a cursor!" }),
-    ).rejects.toBeInstanceOf(ValidationError);
+    const error = await gateway
+      .invoke(actorSouth, "erp.order.search", { ...NOV_RANGE, cursor: "not a cursor!" })
+      .catch((cause: unknown) => cause);
 
+    expect(error).toBeInstanceOf(ValidationError);
+    expect((error as Error).message).not.toContain(CURSOR_ERROR_FRAGMENT);
     expect(erp.upstreamCalls).toBe(before);
+    // 入参校验失败发生在适配器之前，也不会有"执行失败"的审计（Python 同样如此，
+    // 属已知缺口，见迁移计划 §11 的"与 Python 相同的已知缺口"②）
+    expect(gateway.auditor.events.length).toBe(auditBefore);
   });
 
   it("test_rejected_cursor_is_audited", async () => {
@@ -254,22 +282,23 @@ describe("test_erp_pagination.py", () => {
 });
 
 describe("跨语言黄金向量", () => {
+  // 字面量是 33 字节，命名如实标注（早先误写成 32bytes）。
+  const GOLDEN_CURSOR_KEY = "portico-golden-cursor-key-33bytes";
+
   it("同一 cursor_key、同一 actor 与查询条件下，TS 生成的游标与 Python 逐字节相同", async () => {
     // 期望值由本机 Python 生成（poc 视为参考实现，未改动）：
-    //   MockErpAdapter(cursor_key=b"portico-golden-cursor-key-32bytes")
+    //   MockErpAdapter(cursor_key=b"portico-golden-cursor-key-33bytes")
     //   actor = U-1001 / org-demo / region=south-china
     //   params = {start_date:2026-11-01, end_date:2026-11-22, page_size:5, status:paid}
     // 覆盖了三件容易偏的地方：绑定摘要的规范化 JSON、游标体的键序与紧凑分隔符、
     // base64url 不带填充，以及签名截断到前 16 字节。
     const GOLDEN_CURSOR =
-      "eyJrIjpbIjIwMjYtMTEtMTAiLCJPUkQtMTA3MiJdLCJiIjoiZjc5YjFjNjZiZGQ5MjlhODI1ZjQxOTRlOGU0MTc5MDUifQ.FIgSKbdLX-Vv33Msxel7xA";
+      "eyJrIjpbIjIwMjYtMTEtMTAiLCJPUkQtMTA3MiJdLCJiIjoiZjc5YjFjNjZiZGQ5MjlhODI1ZjQxOTRlOGU0MTc5MDUifQ.1ctt6fAPnOSWwbDYbrA7pw";
 
     const { actorSouth } = makeWorld();
     const registry = makeRegistry();
     const adapters = new AdapterRegistry();
-    adapters.register(
-      new MockErpAdapter({ cursorKey: Buffer.from("portico-golden-cursor-key-32bytes") }),
-    );
+    adapters.register(new MockErpAdapter({ cursorKey: Buffer.from(GOLDEN_CURSOR_KEY) }));
     adapters.register(new MockCrmAdapter());
     const gateway = new LocalGateway(registry, adapters, new Auditor());
 
@@ -286,6 +315,36 @@ describe("跨语言黄金向量", () => {
     expect(page.total).toBe(8);
     expect(page.rows).toHaveLength(5);
     expect(page.rows.at(-1)?.order_id).toBe("ORD-1072");
+    expect(page.next_cursor).toBe(GOLDEN_CURSOR);
+  });
+
+  it("非 ASCII 的区域名同样逐字节一致（区域集合的排序与编码）", async () => {
+    // 这一次的绑定材料里 regions 是 ["south-china","中区","华东"]：
+    //   - 排序必须按 Unicode 码点（Python 的 sorted），JS 默认 sort 比 UTF-16 码元；
+    //   - 序列化必须不转义非 ASCII（ensure_ascii=False）。
+    // 期望值同样由本机 Python 生成。
+    const GOLDEN_CURSOR =
+      "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNjFmOTliY2Q2NzRjOTk5ZDViOTk1M2U0YjlhYjU5MzkifQ.JKtwWzN1Rs6L-tLk3Ey42g";
+
+    const { actorSouth } = makeWorld();
+
+    // 直连适配器：网关只会按主体范围过滤，造不出多区域的主体
+    const adapter = new MockErpAdapter({ cursorKey: Buffer.from(GOLDEN_CURSOR_KEY) });
+    const ctx = new ExecutionContext({
+      actor: actorSouth,
+      contract: null,
+      params: { start_date: "2026-11-01", end_date: "2026-11-22", page_size: 5 },
+      dataScope: { region: new Set(["south-china", "华东", "中区"]) },
+      idempotencyKey: null,
+      traceId: "trc_test",
+      deadlineMs: 5000,
+      signal: new AbortController().signal,
+    });
+
+    const page = (await adapter.execute(ctx)) as unknown as Page;
+
+    expect(page.total).toBe(30);
+    expect(page.rows).toHaveLength(5);
     expect(page.next_cursor).toBe(GOLDEN_CURSOR);
   });
 });

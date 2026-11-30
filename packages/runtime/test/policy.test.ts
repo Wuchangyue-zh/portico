@@ -142,6 +142,22 @@ describe("policy.authorize", () => {
     expect(decision.allowed).toBe(true);
   });
 
+  it("D-15 维度值是空数组时拒绝（语义不明，不当成没传）", () => {
+    // 当成"没传"的话，适配器会拿到一个空范围去过滤，结果是一条都不返回——
+    // 用户会以为"查过了没数据"，比直接报错更糟。
+    // 空字符串走另一条路（set 里是 ""，直接判越权），与 Python 的报错一致。
+    const directory = makeDirectory();
+    const actor = actorFor(makeIdp(directory), "U-1001");
+
+    const emptyArray = authorize(actor, erpContract(), { ...NOV_RANGE, region: [] });
+    expect(emptyArray.allowed).toBe(false);
+    expect(emptyArray.reason).toContain("为空");
+
+    const emptyString = authorize(actor, erpContract(), { ...NOV_RANGE, region: "" });
+    expect(emptyString.allowed).toBe(false);
+    expect(emptyString.reason).toContain("超出授权范围");
+  });
+
   it("原型链上的同名属性不算「调用方传了这个维度」（用 Object.hasOwn 判断）", () => {
     // 用 in 判断会被原型链骗过：params 自己没写 region，但原型上有，
     // 就会被当成显式请求去校验——那是在替调用方编造参数。

@@ -20,8 +20,13 @@ function decodePayload(token: string): Record<string, unknown> {
 
 /** 用测试密钥手工签一个令牌，用来构造"合法签名 + 奇怪载荷"的用例。 */
 function signForTest(claims: Record<string, unknown>): string {
+  return signRawPayloadForTest(JSON.stringify(claims));
+}
+
+/** 直接给原始载荷文本签名：用来造 JSON.stringify 表达不出来的值（例如 1e400 → Infinity）。 */
+function signRawPayloadForTest(payloadJson: string): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
-  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const payload = Buffer.from(payloadJson, "utf8").toString("base64url");
   const signature = createHmac("sha256", SECRET)
     .update(`${header}.${payload}`, "ascii")
     .digest("base64url");
@@ -179,6 +184,24 @@ describe("test_p04_identity_not_forgeable.py", () => {
       const token = signForTest({ sub: "U-1001", org: "org-demo", iat: now, exp });
       expect(() => idp.authenticate(token), JSON.stringify(exp)).toThrow(Unauthorized);
     }
+  });
+
+  it("exp 溢出成 Infinity 时按已过期处理（原始载荷 1e400）", () => {
+    // JSON.stringify(Infinity) 是 null，写不出这个用例，只能给原始载荷文本签名。
+    // JSON.parse("1e400") 得到 Infinity：typeof 是 number，但不是有限数。
+    const now = Math.floor(Date.now() / 1000);
+    const token = signRawPayloadForTest(
+      `{"sub":"U-1001","org":"org-demo","iat":${String(now)},"exp":1e400}`,
+    );
+
+    // 前提：这份载荷确实解析出 Infinity，否则没测到点子上
+    const payloadB64 = token.split(".")[1] ?? "";
+    const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as {
+      exp: number;
+    };
+    expect(parsed.exp).toBe(Number.POSITIVE_INFINITY);
+
+    expect(() => makeIdp().authenticate(token)).toThrow(Unauthorized);
   });
 
   it("exp 是数字且未到期时正常认证", () => {

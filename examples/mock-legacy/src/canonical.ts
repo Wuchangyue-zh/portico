@@ -59,7 +59,20 @@ function serialize(value: unknown): string {
       return value ? "true" : "false";
     case "object": {
       if (Array.isArray(value)) {
+        // 稀疏数组会序列化出空槽（"[,1]"），不是合法 JSON。
+        for (let index = 0; index < value.length; index += 1) {
+          if (!Object.hasOwn(value, index)) {
+            throw new TypeError("无法规范化序列化的值：稀疏数组");
+          }
+        }
         return `[${value.map((item: unknown) => serialize(item)).join(",")}]`;
+      }
+      const prototype = Object.getPrototypeOf(value) as { constructor?: { name?: string } } | null;
+      if (prototype !== Object.prototype && prototype !== null) {
+        // Date、Map、Set、类实例在这里都会被序列化成 {}（JSON.stringify 的默认行为），
+        // 不同的值塌缩成同一个字符串，指纹就废了。宁可报错。
+        const name = prototype.constructor?.name ?? "未知类型";
+        throw new TypeError(`无法规范化序列化的值：只接受普通对象与数组，收到 ${name}`);
       }
       const record = value as Record<string, unknown>;
       const fields = sortedKeys(record).map(

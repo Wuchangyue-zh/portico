@@ -56,7 +56,7 @@ class RecordingSlowAdapter implements Adapter {
 }
 
 describe("gateway 的调用顺序", () => {
-  it("先鉴权再校验入参：有权限但越权时拿到的是 Forbidden，不是 schema 报错", () => {
+  it("先鉴权再校验入参：有权限但越权时拿到的是 Forbidden，不是 schema 报错", async () => {
     // C3-3：原来的用例用的是实习生（连能力都发现不了），Forbidden 来自"发现即鉴权"，
     // 根本没走到 policy，所以这条测试是空转的。这里换成 U-1001：
     //   - region: "north-china" → policy 判定为显式越权
@@ -76,13 +76,19 @@ describe("gateway 的调用顺序", () => {
     );
     const gateway = new LocalGateway(registry, new AdapterRegistry(), new Auditor());
 
-    return expect(
-      gateway.invoke(south, "erp.order.search", {
+    const error = await gateway
+      .invoke(south, "erp.order.search", {
         ...NOV_RANGE,
         region: "north-china",
         page_size: "x",
-      }),
-    ).rejects.toBeInstanceOf(Forbidden);
+      })
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(Forbidden);
+    // 证据要落在"是 policy 拒的"：审计 reason 必须是越权说明，而不是 schema 报错
+    const last = gateway.auditor.events.at(-1);
+    expect(last?.reason).toContain("超出授权范围");
+    expect(last?.resultStatus).toBe("rejected");
   });
 
   it("适配器缺失：转成 UPSTREAM_UNAVAILABLE 并留痕", () => {
@@ -239,5 +245,40 @@ describe("D-11 强制 async 与耗时复核", () => {
     }
 
     expect(rejections).toEqual([]);
+  });
+
+  it("D-11 适配器超时后才失败时，报的是超时而不是它的原始错误", async () => {
+    // 失败分支同样复核耗时：适配器往往正是因为超时才抛错（连接被掐、上游 504）。
+    // 把它的原始错误报上去，调用方会当成业务失败去重试，而实际原因是被网关判了超时。
+    const directory = makeDirectory();
+    const idp = makeIdp(directory);
+    const actor = actorFor(idp, "U-1001");
+
+    const registry = new CapabilityRegistry();
+    registry.register(erpContractWithTimeout(100));
+    const adapters = new AdapterRegistry();
+    adapters.register(new LateRejectAdapter());
+    const gateway = new LocalGateway(registry, adapters, new Auditor());
+
+    const error = await gateway
+      .invoke(actor, "erp.order.search", NOV_RANGE)
+      .catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect((error as Error).message).not.toContain("超时之后才失败");
+    expect((error as Error).message).toContain("上限");
+  });
+
+  it("D-11 类型层：同步返回值的适配器无法通过类型检查", () => {
+    // 运行时的检查已经有了；这里锁住**编译期**的约束，防止有人把 Adapter 的
+    // 返回类型改回 `T | Promise<T>`——那样同步驱动又会被允许，D-11 就白改了。
+    // 类型检查在编译期完成，运行期只需要这个对象能构造出来。
+    const syncAdapter: Adapter = {
+      ref: "adapter://sync",
+      // @ts-expect-error 同步返回值不符合 Adapter.execute，必须返回 Promise
+      execute: () => ({ rows: [] }),
+    };
+
+    expect(syncAdapter.ref).toBe("adapter://sync");
   });
 });

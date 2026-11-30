@@ -69,6 +69,40 @@ describe("canonicalJson", () => {
 
     expect(canonicalJson(value)).toBe('{"constructor":1,"hasOwnProperty":3,"toString":2}');
   });
+
+  // ---- D-19：会塌缩或产出非法 JSON 的值一律报错 ----
+
+  it("D-19 非普通对象（Date / Map / Set / 类实例）报错，而不是塌缩成 {}", () => {
+    // JSON.stringify 对它们都输出 {}，不同的值会得到同一个指纹。
+    class Money {
+      readonly amount = 1;
+    }
+
+    for (const value of [new Date(0), new Map([["a", 1]]), new Set([1]), new Money()]) {
+      expect(() => canonicalJson({ v: value }), value.constructor.name).toThrow(TypeError);
+    }
+  });
+
+  it("D-19 稀疏数组报错，而不是输出非法 JSON", () => {
+    // 构造稀疏数组而不用字面量写法，避免依赖 no-sparse-arrays 这条 lint 规则的开关
+    const sparse = [1, 2, 3];
+    delete (sparse as unknown as Record<string, unknown>)["1"];
+    expect(1 in sparse).toBe(false);
+
+    expect(() => canonicalJson(sparse)).toThrow(TypeError);
+  });
+
+  it("D-19 Object.create(null) 的对象仍然可以序列化", () => {
+    const bare = Object.assign(Object.create(null) as Record<string, unknown>, { b: 1, a: 2 });
+
+    expect(canonicalJson(bare)).toBe('{"a":2,"b":1}');
+  });
+
+  it("D-19 undefined / 函数 / bigint 报错，而不是静默丢键", () => {
+    for (const value of [undefined, () => 1, 1n]) {
+      expect(() => canonicalJson({ v: value }), typeof value).toThrow(TypeError);
+    }
+  });
 });
 
 describe("canonicalDigest", () => {

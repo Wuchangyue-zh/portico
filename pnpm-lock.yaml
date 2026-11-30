@@ -41,6 +41,10 @@ importers:
       '@portico/runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
+    devDependencies:
+      '@portico/test-fixtures':
+        specifier: workspace:*
+        version: link:../../packages/test-fixtures
 
   packages/contract:
     dependencies:
@@ -62,6 +66,19 @@ importers:
       zod:
         specifier: ^4.6.7
         version: 4.6.7
+    devDependencies:
+      '@portico/test-fixtures':
+        specifier: workspace:*
+        version: link:../test-fixtures
+
+  packages/test-fixtures:
+    dependencies:
+      '@portico/contract':
+        specifier: workspace:*
+        version: link:../contract
+      '@portico/runtime':
+        specifier: workspace:*
+        version: link:../runtime
 
 packages:
 

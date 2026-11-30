@@ -90,7 +90,20 @@ function base64url(raw: Uint8Array | string): string {
   return Buffer.from(raw).toString("base64url");
 }
 
-function unbase64url(text: string): string {
+/** 按 Unicode 码点比较字符串，与 Python 的 str 排序一致；JS 的 `<` 比的是 UTF-16 码元。 */
+function compareCodePoints(left: string, right: string): number {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const x = a[index]?.codePointAt(0) ?? 0;
+    const y = b[index]?.codePointAt(0) ?? 0;
+    if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return a.length - b.length;
+}function unbase64url(text: string): string {
   return Buffer.from(text, "base64url").toString("utf8");
 }
 
@@ -220,19 +233,19 @@ export class MockErpAdapter {
 
   /** 游标绑定的上下文指纹：谁在查、能看哪些区域、按什么条件查。 */
   #binding(ctx: ExecutionContext, allowedRegions: ReadonlySet<string>): string {
-    const query: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(ctx.params)) {
-      if (!UNBOUND_PARAMS.has(key)) {
-        query[key] = value;
-      }
-    }
+    // 用 Object.fromEntries 而不是 query[key] = value：后者对 "__proto__" 会走 setter，
+    // 那个参数会从绑定里消失，不同查询算出同一个指纹（与 canonical.ts 同一个坑）。
+    const query = Object.fromEntries(
+      Object.entries(ctx.params).filter(([key]) => !UNBOUND_PARAMS.has(key)),
+    );
     // 用适配器自己的 ref 做命名空间，而不是 ctx.contract：游标由本适配器签发和验证，
     // 不应依赖调用方是否传了契约对象（P04 的直连适配器用例就不传）。
     const material = {
       adapter: this.ref,
       org: ctx.actor.orgId,
       sub: ctx.actor.subjectId,
-      regions: [...allowedRegions].sort(),
+      // 码点排序，与 Python 的 sorted() 一致；默认 sort 比的是 UTF-16 码元
+      regions: [...allowedRegions].sort(compareCodePoints),
       query,
     };
     return canonicalDigest(material).slice(0, 32);

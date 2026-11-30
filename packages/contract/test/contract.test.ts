@@ -413,6 +413,28 @@ describe("test_contract.py", () => {
     expect(hits).toEqual([]);
   });
 
+  it("结构守卫：契约 schema 对 input_schema 内部是开放的（D-12 的前提）", () => {
+    // D-12 的取舍建立在"契约 schema 不检查 input_schema 里的关键字是否标准"这一点上：
+    // 因为开放，Ajv strict 才有机会在注册期拦下 x-unit 这类未知关键字。
+    // 哪天 specs/ 给 input_schema 加了 additionalProperties:false，这条会红，
+    // 提醒我们重新核对 D-12 的说明与测试是否还成立。
+    const schema = JSON.parse(
+      readFileSync(join(REPO_ROOT, "specs", "capability.schema.json"), "utf8"),
+    ) as {
+      $defs: { jsonSchema: { additionalProperties?: unknown; properties: Record<string, unknown> } };
+    };
+    const jsonSchemaDef = schema.$defs.jsonSchema;
+
+    expect(jsonSchemaDef.additionalProperties).toBeUndefined();
+    // 只声明了这几个关键字，没有枚举 input_schema 的所有合法 key
+    expect(Object.keys(jsonSchemaDef.properties).sort()).toEqual([
+      "additionalProperties",
+      "properties",
+      "required",
+      "type",
+    ]);
+  });
+
   it("test_error_message_points_at_the_field", () => {
     // 报错必须指到具体字段，否则契约评审会变成猜谜。
     const data = base();

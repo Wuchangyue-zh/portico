@@ -112,6 +112,11 @@ export function authorize(
           `数据维度 '${dimension}' 的取值必须是字符串或字符串数组，按 fail-closed 拒绝`,
         );
       }
+      if (requestedSet.size === 0) {
+        // 显式给了空数组（或空字符串）：语义不明。当成"没传"会让底层拿到一个空的范围
+        // 去过滤，结果是一条都不返回——用户会以为"查过了没数据"。直接拒更清楚。
+        return deny(`数据维度 '${dimension}' 的取值为空，按 fail-closed 拒绝`);
+      }
 
       const outside = sortedList(requestedSet).filter((value) => !allowedValues.has(value));
       if (outside.length > 0) {

@@ -18,5 +18,8 @@
   "dependencies": {
     "@portico/contract": "workspace:*",
     "@portico/runtime": "workspace:*"
+  },
+  "devDependencies": {
+    "@portico/test-fixtures": "workspace:*"
   }
 }

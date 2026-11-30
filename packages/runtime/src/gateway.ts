@@ -314,6 +314,15 @@ export class LocalGateway implements GatewayPort {
       }
 
       return payload;
+    } catch (error) {
+      // 失败分支同样要复核耗时：适配器往往正是因为超时才抛错（连接被掐、上游 504）。
+      // 这时把它的原始错误报上去，调用方会当成业务失败去重试，而实际原因是超时。
+      if (!(error instanceof UpstreamUnavailable) && performance.now() - startedAt > timeoutMs) {
+        const timeoutFailure = timeoutError();
+        controller.abort(timeoutFailure);
+        throw timeoutFailure;
+      }
+      throw error;
     } finally {
       clearTimeout(timer);
     }
