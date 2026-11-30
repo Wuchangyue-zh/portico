@@ -4,39 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 黄金向量只在手动触发时重算：tag 的内容永远不变，每次 push 都重跑
+  # 等于重复验证一个常量。见 tools/golden/README.md。
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# 迁移期间两套实现并存：poc/（Python 参考实现）在删除前一直跑测试，
-# TypeScript 侧跑 typecheck、lint、test、smoke。
+# poc/ 已在迁移第 6 步删除；参考实现保留在附注 tag poc-python-final 上。
+# 现在只剩 TypeScript 一条主线，外加一个手动触发的黄金向量校验 job。
 jobs:
-  python:
-    name: Python PoC (pytest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: poc
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      # 版本固定到本地跑出 97/97 时的实际组合（pip show 读数）。
-      # mcp 没有写进 poc/pyproject.toml，这里显式安装（poc/ 已冻结，不改它）。
-      - name: Install dependencies
-        run: >-
-          python -m pip install
-          mcp==1.28.1
-          jsonschema==4.26.0
-          pytest==9.0.1
-
-      - name: Run pytest
-        run: python -m pytest
-
   typescript:
     name: TypeScript (node ${{ matrix.node }})
     runs-on: ubuntu-latest
@@ -78,3 +55,37 @@ jobs:
       # 服务在脚本内部启动与关闭（0 端口），不残留进程。
       - name: Smoke (MCP over streamable HTTP)
         run: pnpm smoke:mcp
+
+      # 可运行证据：把 P01/P02/P04/P06 的结论打印成人能看懂的形式。
+      # 它不产生新断言，但会走一遍完整的网关链路，能抓到"测试没覆盖到的接缝"。
+      - name: Demo
+        run: pnpm demo
+
+  # 只在手动触发（workflow_dispatch）时运行：从 tag 重算黄金向量，与仓库里的
+  # expected.json 做 diff。证明"期望值确实来自那个 tag 上的 Python 原文"。
+  golden-vectors:
+    name: Golden vectors @ poc-python-final
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # 参考实现已不在工作区里，从附注 tag 检出到独立目录
+      - uses: actions/checkout@v4
+        with:
+          ref: poc-python-final
+          path: poc-final
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Recompute golden vectors from the tag
+        run: >-
+          python tools/golden/generate.py
+          --mock-erp poc-final/poc/src/portico_poc/adapters/mock_erp.py
+          > /tmp/recomputed.json
+
+      - name: Diff against the committed expectations
+        run: diff -u tools/golden/expected.json /tmp/recomputed.json

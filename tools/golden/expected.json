@@ -1,0 +1,79 @@
+{
+  "generated_from": "poc-python-final:poc/src/portico_poc/adapters/mock_erp.py",
+  "note": "由 tools/golden/generate.py 重算；不要手改，改向量定义后重跑。",
+  "vectors": [
+    {
+      "cursor_key": "portico-golden-cursor-key-33bytes",
+      "description": "只有华南区域，页长 5：最基础的翻页游标",
+      "last_order_id": "ORD-1084",
+      "name": "south_only_page5",
+      "next_cursor": "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiOTM1MWU2NTUwNzU4ODU5Nzg1YmMzZmNhZGQzZmEwNGEifQ.yjkd-8Y78lR4FLTfCN3Edg",
+      "params": {
+        "end_date": "2026-11-22",
+        "page_size": 5,
+        "start_date": "2026-11-01"
+      },
+      "regions": [
+        "south-china"
+      ],
+      "row_count": 5,
+      "total": 30
+    },
+    {
+      "cursor_key": "portico-golden-cursor-key-33bytes",
+      "description": "华南 + 状态过滤（status=paid），页长 5",
+      "last_order_id": "ORD-1072",
+      "name": "status_paid_page5",
+      "next_cursor": "eyJrIjpbIjIwMjYtMTEtMTAiLCJPUkQtMTA3MiJdLCJiIjoiZjc5YjFjNjZiZGQ5MjlhODI1ZjQxOTRlOGU0MTc5MDUifQ.1ctt6fAPnOSWwbDYbrA7pw",
+      "params": {
+        "end_date": "2026-11-22",
+        "page_size": 5,
+        "start_date": "2026-11-01",
+        "status": "paid"
+      },
+      "regions": [
+        "south-china"
+      ],
+      "row_count": 5,
+      "total": 8
+    },
+    {
+      "cursor_key": "portico-golden-cursor-key-33bytes",
+      "description": "三个 BMP 区域（south-china/华东/中区），页长 5",
+      "last_order_id": "ORD-1084",
+      "name": "bmp_regions_page5",
+      "next_cursor": "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNjFmOTliY2Q2NzRjOTk5ZDViOTk1M2U0YjlhYjU5MzkifQ.JKtwWzN1Rs6L-tLk3Ey42g",
+      "params": {
+        "end_date": "2026-11-22",
+        "page_size": 5,
+        "start_date": "2026-11-01"
+      },
+      "regions": [
+        "south-china",
+        "中区",
+        "华东"
+      ],
+      "row_count": 5,
+      "total": 30
+    },
+    {
+      "cursor_key": "portico-golden-cursor-key-33bytes",
+      "description": "含增补平面字符的区域（U+FF5E 与 U+1F600），页长 5。码点序与 UTF-16 码元序在这里不同，用来锁住排序实现",
+      "last_order_id": "ORD-1084",
+      "name": "astral_regions_page5",
+      "next_cursor": "eyJrIjpbIjIwMjYtMTEtMDEiLCJPUkQtMTA4NCJdLCJiIjoiNTVkNTgxOGQ3NzVhODJiM2FkOGM4MjNhYTFiNzBlOGQifQ.fDkIwj07jOob7GIO_LRhdA",
+      "params": {
+        "end_date": "2026-11-22",
+        "page_size": 5,
+        "start_date": "2026-11-01"
+      },
+      "regions": [
+        "south-china",
+        "～",
+        "😀"
+      ],
+      "row_count": 5,
+      "total": 30
+    }
+  ]
+}
