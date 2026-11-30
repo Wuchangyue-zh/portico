@@ -1,0 +1,138 @@
+/**
+ * Postgres 版 IdempotencyStore。
+ *
+ * 关键点（设计 §2 P5 / §5）：占位必须是原子的。两个并发的同键请求只能有一个
+ * 真正拿到执行权，另一个必须看到已有记录。做法是
+ *
+ *     INSERT … ON CONFLICT DO NOTHING RETURNING *
+ *
+ * 插入成功 → `claimed`；没有返回行 → 说明别人先占了，再 SELECT 一次把记录读出来。
+ * 不能先 SELECT 再 INSERT：两个请求会同时看到"不存在"，然后其中一个撞主键报错。
+ */
+import type {
+  ClaimInput,
+  ClaimResult,
+  IdempotencyRecord,
+  IdempotencyScope,
+  IdempotencyState,
+  IdempotencyStore,
+} from "@portico/runtime";
+
+import type { StorePool } from "./pool.ts";
+
+interface IdempotencyRow {
+  readonly org_id: string;
+  readonly actor_id: string;
+  readonly capability_id: string;
+  readonly idempotency_key: string;
+  readonly request_digest: string;
+  readonly state: string;
+  readonly response: unknown;
+  readonly trace_id: string;
+  readonly created_at: Date;
+  readonly locked_until: Date;
+  readonly expires_at: Date;
+}
+
+const COLUMNS = `org_id, actor_id, capability_id, idempotency_key, request_digest,
+  state, response, trace_id, created_at, locked_until, expires_at`;
+
+function toRecord(row: IdempotencyRow): IdempotencyRecord {
+  const state: IdempotencyState =
+    row.state === "succeeded" || row.state === "uncertain" ? row.state : "in_progress";
+
+  return {
+    scope: {
+      orgId: row.org_id,
+      actorId: row.actor_id,
+      capabilityId: row.capability_id,
+      idempotencyKey: row.idempotency_key,
+    },
+    requestDigest: row.request_digest,
+    state,
+    response: row.response ?? null,
+    traceId: row.trace_id,
+    createdAt: row.created_at,
+    lockedUntil: row.locked_until,
+    expiresAt: row.expires_at,
+  };
+}
+
+const WHERE_SCOPE = `org_id = $1 AND actor_id = $2 AND capability_id = $3 AND idempotency_key = $4`;
+
+function scopeValues(scope: IdempotencyScope): unknown[] {
+  return [scope.orgId, scope.actorId, scope.capabilityId, scope.idempotencyKey];
+}
+
+export class PostgresIdempotencyStore implements IdempotencyStore {
+  readonly #pool: StorePool;
+
+  constructor(pool: StorePool) {
+    this.#pool = pool;
+  }
+
+  async claim(input: ClaimInput): Promise<ClaimResult> {
+    const now = input.now ?? new Date();
+    const lockedUntil = new Date(now.getTime() + input.leaseMs);
+    const expiresAt = new Date(now.getTime() + input.ttlMs);
+
+    const inserted = await this.#pool.query<IdempotencyRow>(
+      `INSERT INTO idempotency_records (
+         org_id, actor_id, capability_id, idempotency_key, request_digest,
+         state, response, trace_id, created_at, locked_until, expires_at
+       ) VALUES ($1,$2,$3,$4,$5,'in_progress',NULL,$6,$7,$8,$9)
+       ON CONFLICT (org_id, actor_id, capability_id, idempotency_key) DO NOTHING
+       RETURNING ${COLUMNS}`,
+      [...scopeValues(input.scope), input.requestDigest, input.traceId, now, lockedUntil, expiresAt],
+    );
+
+    const claimedRow = inserted.rows[0];
+    if (claimedRow !== undefined) {
+      return { kind: "claimed", record: toRecord(claimedRow) };
+    }
+
+    // 没有返回行 = 已有记录。再读一次把它取出来（中间不会被删：删除只发生在
+    // release，而 release 只会由占位成功的那个请求调用）。
+    const existing = await this.get(input.scope);
+    if (existing === null) {
+      // 极端情况：刚被判为冲突，读的时候已经被 release 掉了。按"没抢到"处理，
+      // 让网关把这次调用当成冲突返回，而不是悄悄执行第二次。
+      throw new Error("幂等占位冲突但记录已不存在，请重试");
+    }
+    return { kind: "existing", record: existing };
+  }
+
+  async complete(scope: IdempotencyScope, response: unknown): Promise<void> {
+    const result = await this.#pool.query(
+      `UPDATE idempotency_records
+          SET state = 'succeeded', response = $5::jsonb
+        WHERE ${WHERE_SCOPE}`,
+      [...scopeValues(scope), JSON.stringify(response ?? null)],
+    );
+    if (result.rowCount !== 1) {
+      throw new Error(`幂等记录不存在，无法完成：${scope.capabilityId}`);
+    }
+  }
+
+  async release(scope: IdempotencyScope): Promise<void> {
+    await this.#pool.query(`DELETE FROM idempotency_records WHERE ${WHERE_SCOPE}`, [
+      ...scopeValues(scope),
+    ]);
+  }
+
+  async markUncertain(scope: IdempotencyScope): Promise<void> {
+    await this.#pool.query(
+      `UPDATE idempotency_records SET state = 'uncertain', response = NULL WHERE ${WHERE_SCOPE}`,
+      [...scopeValues(scope)],
+    );
+  }
+
+  async get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {
+    const result = await this.#pool.query<IdempotencyRow>(
+      `SELECT ${COLUMNS} FROM idempotency_records WHERE ${WHERE_SCOPE}`,
+      [...scopeValues(scope)],
+    );
+    const row = result.rows[0];
+    return row === undefined ? null : toRecord(row);
+  }
+}
