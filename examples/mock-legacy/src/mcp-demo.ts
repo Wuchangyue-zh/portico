@@ -1,0 +1,92 @@
+/**
+ * 示例接线：把 mock ERP / CRM 适配器接到 MCP 服务上。
+ *
+ * 与 poc/src/portico_poc/mcp_adapter/server.py 的 build_group_policies + PorticoMcpApp
+ * 组装方式对应。放在 mock-legacy 而不是 runtime，是因为 runtime 不能依赖 mock 适配器。
+ *
+ * 这里的组策略是**示例**：真实部署时从企业 IdP 的组定义或配置中心加载。
+ * 但结构是真的：一个组同时携带权限点和数据维度。
+ */
+import {
+  AdapterRegistry,
+  Auditor,
+  CapabilityRegistry,
+  GroupPolicy,
+  IdentityBridge,
+  LocalGateway,
+  PorticoMcpApp,
+} from "@portico/runtime";
+import { loadContracts } from "@portico/contract";
+
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { MockCrmAdapter } from "../src/crm.ts";
+import { MockErpAdapter } from "../src/erp.ts";
+
+/** examples/mock-legacy/src → mock-legacy → examples → 仓库根。 */
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const EXAMPLES = join(REPO_ROOT, "specs", "examples");
+
+/**
+ * IdP 组 → 权限与范围。
+ *
+ * 三个组刻意覆盖三种情况：能读能写、只能读、只有权限点但缺数据维度（fail-closed）。
+ */
+export function buildGroupPolicies(): Record<string, GroupPolicy> {
+  return {
+    "portico-sales-south": new GroupPolicy({
+      permissions: ["erp.order.read", "crm.customer.read", "crm.customer.write"],
+      scope: { region: ["south-china"], customer_owner: ["*"] },
+    }),
+    "portico-sales-north": new GroupPolicy({
+      permissions: ["erp.order.read", "crm.customer.read", "crm.customer.write"],
+      scope: { region: ["north-china"], customer_owner: ["*"] },
+    }),
+    "portico-readonly": new GroupPolicy({
+      permissions: ["erp.order.read"],
+      // 必须声明 region：erp.order.search 契约要求该维度，
+      // 缺了它能力会被 fail-closed 隐藏——这是设计如此，不是 bug
+      scope: { region: ["south-china"], customer_owner: ["*"] },
+    }),
+  };
+}
+
+export interface DemoAppOptions {
+  readonly gatewaySecret: string;
+  readonly orgId?: string;
+}
+
+/**
+ * 组装一个可调用的示例服务：注册中心 + mock 适配器 + 网关 + 身份桥。
+ *
+ * 与 Python 的 PorticoMcpApp(gateway_secret=..., org_id=...) 等价，
+ * 但所有调用都经 GatewayPort（D-17），因此有超时、有审计。
+ */
+export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
+  const registry = new CapabilityRegistry();
+  registry.registerAll(
+    loadContracts([
+      join(EXAMPLES, "erp.order.search.json"),
+      join(EXAMPLES, "crm.customer.update_note.json"),
+    ]),
+    { publish: true },
+  );
+
+  const adapters = new AdapterRegistry();
+  adapters.register(new MockErpAdapter());
+  adapters.register(new MockCrmAdapter());
+
+  const gateway = new LocalGateway(registry, adapters, new Auditor());
+  const bridge = new IdentityBridge(buildGroupPolicies(), {
+    orgId: options.orgId ?? "org-demo",
+  });
+
+  return new PorticoMcpApp({
+    gateway,
+    registry,
+    bridge,
+    gatewaySecret: options.gatewaySecret,
+    orgId: options.orgId ?? "org-demo",
+  });
+}

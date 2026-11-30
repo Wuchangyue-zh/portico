@@ -1,0 +1,172 @@
+/**
+ * 冒烟：用真实 MCP 客户端连上跑起来的 TS 服务，验证它能被 MCP 客户端加载。
+ *
+ * 对应验收标准 §9 第 3 条的三件事：
+ *   1. 列出工具；
+ *   2. 一次带身份的调用成功；
+ *   3. 一次越权调用被拒。
+ *
+ * 服务的启动与关闭都在本脚本里做完（对应 poc 里"先手动起服务、再跑 smoke"的两步）：
+ *   - 用 0 端口让系统分配，避免与开发机上已跑的服务撞端口；
+ *   - 在 finally 里关闭，Windows 与 Linux 行为一致（不依赖 SIGTERM）。
+ *
+ * 对应 poc/smoke_mcp.py。
+ */
+import { createDemoApp } from "@portico/mock-legacy";
+import { startMcpServer } from "@portico/runtime";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const SECRET = process.env["PORTICO_GATEWAY_SECRET"] ?? "smoke-secret-0123456789";
+const ORG_ID = "org-demo";
+
+const failures: string[] = [];
+
+function check(condition: boolean, message: string): void {
+  if (!condition) {
+    failures.push(message);
+  }
+}
+
+function attribution(user: string, groups: string): Record<string, string> {
+  return {
+    "x-portico-gateway-secret": SECRET,
+    "x-obot-user-id": user,
+    "x-obot-user-name": user,
+    "x-obot-idp-groups": groups,
+  };
+}
+
+interface ToolPayload {
+  readonly status?: string;
+  readonly result?: { readonly rows?: { readonly region: string }[] };
+  readonly error?: { readonly code?: string };
+  readonly capabilities?: { readonly capability_id: string }[];
+}
+
+function payloadOf(result: unknown): ToolPayload {
+  const content = (result as { content?: { text?: string }[] }).content;
+  const text = content?.[0]?.text;
+  if (typeof text !== "string") {
+    throw new Error("工具返回值里没有文本内容");
+  }
+  return JSON.parse(text) as ToolPayload;
+}
+
+async function withSession<T>(
+  url: string,
+  headers: Record<string, string>,
+  run: (client: Client) => Promise<T>,
+): Promise<T> {
+  const client = new Client({ name: "portico-smoke", version: "0.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers },
+  });
+  await client.connect(transport);
+  try {
+    return await run(client);
+  } finally {
+    await client.close();
+  }
+}
+
+const app = createDemoApp({ gatewaySecret: SECRET, orgId: ORG_ID });
+const server = await startMcpServer({
+  app,
+  config: { gatewaySecret: SECRET, orgId: ORG_ID, host: "127.0.0.1", port: 0 },
+});
+
+try {
+  console.log(`服务已启动：${server.url}`);
+
+  // ---- 1. 握手 + 工具列表 ----
+  await withSession(server.url, attribution("U-1001", "portico-sales-south"), async (client) => {
+    const init = client.getServerVersion();
+    console.log(`[1] 握手成功 server=${init?.name ?? "?"} version=${init?.version ?? "?"}`);
+
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name).sort();
+    console.log(`[2] 工具列表 ${JSON.stringify(names)}`);
+    check(names.includes("erp_order_search"), "未暴露 erp_order_search");
+    check(
+      names.includes("crm_customer_update_note"),
+      "未暴露 crm_customer_update_note",
+    );
+  });
+
+  // ---- 2. 华南销售查单：带身份的调用成功 ----
+  await withSession(server.url, attribution("U-1001", "portico-sales-south"), async (client) => {
+    const payload = payloadOf(
+      await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+      }),
+    );
+    const regions = [...new Set((payload.result?.rows ?? []).map((row) => row.region))].sort();
+    console.log(`[3] 华南销售 → 区域=${JSON.stringify(regions)} 行数=${String(payload.result?.rows?.length ?? 0)}`);
+    check(payload.status === "succeeded", `华南销售调用失败：${String(payload.error?.code)}`);
+    check(
+      regions.length === 1 && regions[0] === "south-china",
+      `华南销售看到了非授权区域：${JSON.stringify(regions)}`,
+    );
+  });
+
+  // ---- 3. 华北销售查单：同一能力、不同数据 ----
+  await withSession(server.url, attribution("U-1002", "portico-sales-north"), async (client) => {
+    const payload = payloadOf(
+      await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+      }),
+    );
+    const regions = [...new Set((payload.result?.rows ?? []).map((row) => row.region))].sort();
+    console.log(`[4] 华北销售 → 区域=${JSON.stringify(regions)} 行数=${String(payload.result?.rows?.length ?? 0)}`);
+    check(
+      regions.length === 1 && regions[0] === "north-china",
+      `华北销售看到了非授权区域：${JSON.stringify(regions)}`,
+    );
+  });
+
+  // ---- 4. 越权调用被拒 ----
+  await withSession(server.url, attribution("U-1001", "portico-sales-south"), async (client) => {
+    const payload = payloadOf(
+      await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22", region: "north-china" },
+      }),
+    );
+    console.log(`[5] 越区查询 → ${String(payload.error?.code)}`);
+    check(payload.status === "failed", "越区查询未被拒绝");
+    check(payload.error?.code === "FORBIDDEN", `越区查询返回 ${String(payload.error?.code)}`);
+  });
+
+  // ---- 5. 没有网关密钥的伪造身份被拒 ----
+  await withSession(
+    server.url,
+    { "x-obot-user-id": "U-1001", "x-obot-idp-groups": "portico-sales-north" },
+    async (client) => {
+      const payload = payloadOf(
+        await client.callTool({
+          name: "erp_order_search",
+          arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+        }),
+      );
+      console.log(`[6] 伪造身份（无网关密钥）→ ${String(payload.error?.code)}`);
+      check(payload.error?.code === "UNAUTHORIZED", `伪造身份未被拒绝，返回 ${String(payload.error?.code)}`);
+    },
+  );
+} finally {
+  await server.close();
+}
+
+console.log();
+if (failures.length > 0) {
+  console.error("失败：");
+  for (const failure of failures) {
+    console.error("  -", failure);
+  }
+  process.exitCode = 1;
+} else {
+  console.log("全部通过。");
+}

@@ -1,0 +1,404 @@
+/**
+ * Portico 的 MCP 服务 —— 挂到 Obot 上的那一层。
+ *
+ * 部署形态：Obot 里注册为 runtime=remote 的 MCP Server，并勾选 injectObotHeaders
+ * （X-Obot-User-Id、X-Obot-IDP-Groups）。Obot 负责认证员工并把归属头传进来，
+ * 本服务负责把组翻译成权限与数据范围，再经 GatewayPort 走既有的两层鉴权。
+ *
+ * 为什么不用 `McpServer`（SDK 的高层 API）：
+ *   SDK 的 `McpServer#setToolRequestHandlers` 会把 `arguments` 交给
+ *   `validateToolInput` → `safeParseAsync(inputSchema, args)`，而 inputSchema 是 zod。
+ *   zod 的 `z.object` 默认剥掉未知键、可能做类型转换或补默认值——那样
+ *   `additionalProperties:false` 的拒绝语义就没了（D-21 / D-01 / D-07）。
+ *
+ *   改用底层 `Server` + `setRequestHandler(CallToolRequestSchema)`：它在协议层只做
+ *   `CallToolRequestSchema.parse(request)`，而其中的 `arguments` 是
+ *   `z.record(z.string(), z.unknown()).optional()` —— 只要求"是个字符串键的对象"，
+ *   不检查内容、不做类型转换。入参因此原样到达 handler，由 @portico/contract 的
+ *   Ajv 统一校验（与 Python 版同一个校验器、同一份 schema）。
+ *
+ * D-17：所有调用都走 GatewayPort（LocalGateway），不绕过它直接调适配器。
+ * Python 的 server.py 是直连适配器的，那条路径没有超时、没有审计。
+ */
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+
+import type { CapabilityContract, CapabilitySummary } from "@portico/contract";
+
+import type { GatewayPort, InvocationResult } from "../gateway.ts";
+import { Forbidden, PorticoError, ValidationError } from "../errors.ts";
+import type { Actor } from "../identity.ts";
+import type { CapabilityRegistry } from "../registry.ts";
+import type { HeaderBag } from "../integrations/obot.ts";
+import { CallerAttribution, IdentityBridge } from "../integrations/obot.ts";
+
+/** MCP 工具名 → 能力 ID。工具名用下划线，契约 ID 用点号（与 Python 版一致）。 */
+export interface ToolBinding {
+  readonly toolName: string;
+  readonly capabilityId: string;
+  readonly description: string;
+}
+
+export const CONTROL_TOOL_LIST_CAPABILITIES = "list_capabilities";
+
+export const DEFAULT_TOOLS: readonly ToolBinding[] = [
+  {
+    toolName: "erp_order_search",
+    capabilityId: "erp.order.search",
+    description:
+      "按时间区间与区域查询销售订单明细。金额为含税人民币口径。" +
+      "结果超过 page_size 时返回 next_cursor：把它原样作为 cursor 传入可取下一页，" +
+      "翻页期间其余参数必须保持不变；next_cursor 为 null 表示已取完。",
+  },
+  {
+    toolName: "crm_customer_update_note",
+    capabilityId: "crm.customer.update_note",
+    description: "给指定客户追加一条跟进备注。只能追加，不覆盖历史。需幂等键。",
+  },
+];
+
+/** 幂等键在参数里的字段名。只对有副作用的能力注入（D-22）。 */
+export const IDEMPOTENCY_KEY_PARAM = "idempotency_key";
+
+/** 控制工具的入参结构：不接受任何参数。 */
+const EMPTY_INPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {},
+} as const;
+
+export interface PorticoMcpAppOptions {
+  readonly gateway: GatewayPort;
+  readonly registry: CapabilityRegistry;
+  readonly bridge: IdentityBridge;
+  readonly gatewaySecret: string;
+  readonly orgId?: string;
+  readonly tools?: readonly ToolBinding[];
+}
+
+/**
+ * 把网关、注册中心、身份桥组装成一个可调用的服务。
+ *
+ * 与 Python 版的 PorticoMcpApp 对应，但调用走 GatewayPort（D-17），
+ * 且适配器由调用方注入（runtime 不能依赖 mock-legacy）。
+ */
+export class PorticoMcpApp {
+  readonly gateway: GatewayPort;
+  readonly registry: CapabilityRegistry;
+  readonly bridge: IdentityBridge;
+  readonly gatewaySecret: string;
+  readonly tools: readonly ToolBinding[];
+  readonly #orgId: string;
+
+  constructor(options: PorticoMcpAppOptions) {
+    if (options.gatewaySecret === "") {
+      throw new ValidationError("必须配置网关共享密钥，否则任何人都能伪造身份头");
+    }
+    this.gateway = options.gateway;
+    this.registry = options.registry;
+    this.bridge = options.bridge;
+    this.gatewaySecret = options.gatewaySecret;
+    this.#orgId = options.orgId ?? "org-demo";
+    this.tools = options.tools ?? DEFAULT_TOOLS;
+  }
+
+  get orgId(): string {
+    return this.#orgId;
+  }
+
+  // ---- 身份 ----
+
+  actorFromHeaders(headers: HeaderBag): Actor {
+    const attribution = CallerAttribution.fromHeaders(headers, {
+      gatewaySecret: this.gatewaySecret,
+    });
+    return this.bridge.resolve(attribution);
+  }
+
+  // ---- 能力发现 ----
+
+  listCapabilities(actor: Actor): CapabilitySummary[] {
+    return this.registry.discover(actor);
+  }
+
+  // ---- 工具 ----
+
+  toolFor(toolName: string): ToolBinding | undefined {
+    return this.tools.find((binding) => binding.toolName === toolName);
+  }
+
+  /**
+   * tools/list 的输入结构。
+   *
+   * 除了一处注入，返回的就是契约里的 input_schema 原文：不做类型转换、不剥键、
+   * 不补默认值——模型看到的和网关校验的是同一份东西（D-21）。
+   *
+   * 注入的那一处：有副作用的能力需要幂等键，而幂等键是传输层的事，不属于业务契约。
+   * 若把它留给模型随便塞进参数，`additionalProperties:false` 会把它拒掉；
+   * 若让 Ajv 放行它，又会污染"参数即契约"这条不变量。所以在这里显式加上，
+   * 由 resolveInvocation 剥离后再交给网关（D-22）。
+   */
+  inputSchemaFor(contract: CapabilityContract): Record<string, unknown> {
+    const schema = structuredClone(contract.inputSchema) as Record<string, unknown>;
+    if (contract.sideEffect === "none") {
+      return schema;
+    }
+
+    const properties = (schema["properties"] ?? {}) as Record<string, unknown>;
+    properties[IDEMPOTENCY_KEY_PARAM] = {
+      type: "string",
+      description:
+        "幂等键。同一键重放不会产生第二次业务副作用；同一键配不同参数会被拒绝。" +
+        "请为每条新的业务指令生成新的键。",
+    };
+    schema["properties"] = properties;
+    const required = Array.isArray(schema["required"])
+      ? (schema["required"] as string[])
+      : [];
+    schema["required"] = [...required, IDEMPOTENCY_KEY_PARAM];
+    return schema;
+  }
+
+  /** 组装 tools/list 的返回。契约不存在或未发布时不列出该工具。 */
+  listTools(): { name: string; description: string; inputSchema: Record<string, unknown> }[] {
+    const listed = [
+      {
+        name: CONTROL_TOOL_LIST_CAPABILITIES,
+        description: "列出当前调用人有权使用的能力",
+        inputSchema: { ...EMPTY_INPUT_SCHEMA } as Record<string, unknown>,
+      },
+    ];
+
+    for (const binding of this.tools) {
+      const contract = this.registry.latest(binding.capabilityId);
+      if (contract === null) {
+        continue;
+      }
+      listed.push({
+        name: binding.toolName,
+        description: binding.description,
+        inputSchema: this.inputSchemaFor(contract),
+      });
+    }
+
+    return listed;
+  }
+
+  // ---- 调用 ----
+
+  /**
+   * 经网关调用一个能力。所有鉴权、超时、审计都在网关里发生（D-17）。
+   *
+   * Python 版在这里自己做了一遍 policy + validate_input + 幂等键检查，
+   * 再把 ExecutionContext 直接交给适配器——那条路径没有超时，也没有审计。
+   */
+  async call(
+    actor: Actor,
+    capabilityId: string,
+    params: Record<string, unknown>,
+    options: { idempotencyKey?: string | null } = {},
+  ): Promise<InvocationResult> {
+    return this.gateway.invoke(actor, capabilityId, params, {
+      idempotencyKey: options.idempotencyKey ?? null,
+    });
+  }
+}
+
+/** 把一个工具的调用参数拆成"业务参数 + 幂等键"。 */
+export function resolveInvocation(
+  contract: CapabilityContract,
+  args: Record<string, unknown>,
+): { params: Record<string, unknown>; idempotencyKey: string | null } {
+  if (contract.sideEffect === "none") {
+    return { params: args, idempotencyKey: null };
+  }
+
+  const params = Object.fromEntries(
+    Object.entries(args).filter(([key]) => key !== IDEMPOTENCY_KEY_PARAM),
+  );
+  const key = args[IDEMPOTENCY_KEY_PARAM];
+  // 类型不对就交给网关按"缺少幂等键"处理，不要在这里猜
+  return { params, idempotencyKey: typeof key === "string" ? key : null };
+}
+
+/** 从 handler 的 extra 里取头所需的最小结构（只依赖我们真正用到的字段）。 */
+export interface RequestExtraLike {
+  readonly requestInfo?: { readonly headers?: HeaderBag };
+}
+
+/** 从 handler 的 extra 里取 HTTP 头。 */
+export function headersFromExtra(extra: RequestExtraLike): HeaderBag {
+  const headers = extra.requestInfo?.headers;
+  if (headers === undefined || Object.keys(headers).length === 0) {
+    // 与 Python 一致：没有 HTTP 上下文就没法确认调用人，直接拒
+    throw new ValidationError("缺少 HTTP 请求上下文，本服务只支持 HTTP 传输");
+  }
+  return headers;
+}
+
+/** 工具调用结果的统一形状：成功带 result，失败带 error.code 与 message。 */
+interface ToolResponse {
+  readonly status: "succeeded" | "failed";
+  readonly result?: unknown;
+  readonly error?: { readonly code: string; readonly message: string };
+}
+
+function toText(payload: unknown): { type: "text"; text: string }[] {
+  return [{ type: "text", text: JSON.stringify(payload, null, 2) }];
+}
+
+/**
+ * 工具调用的统一收口：错误必须变成结构化的可判断信息，而不是抛栈。
+ *
+ * Agent 依赖 error.code 决定重试还是停手，所以绝不能把异常糊成 500。
+ */
+async function runTool(
+  app: PorticoMcpApp,
+  extra: RequestExtraLike,
+  capabilityId: string,
+  args: Record<string, unknown>,
+): Promise<{ content: { type: "text"; text: string }[] }> {
+  try {
+    const actor = app.actorFromHeaders(headersFromExtra(extra));
+    const contract = app.registry.latest(capabilityId);
+    if (contract === null) {
+      throw new Forbidden("能力不存在或无权访问");
+    }
+    const { params, idempotencyKey } = resolveInvocation(contract, args);
+    const result = await app.call(actor, capabilityId, params, { idempotencyKey });
+    const payload: ToolResponse = { status: "succeeded", result: result.result };
+    return { content: toText(payload) };
+  } catch (error) {
+    if (error instanceof PorticoError) {
+      const payload: ToolResponse = {
+        status: "failed",
+        error: { code: error.code, message: error.message },
+      };
+      return { content: toText(payload) };
+    }
+    // 非平台错误不吞：交给 SDK 记日志，但仍然给调用方一个可判断的形状
+    const payload: ToolResponse = {
+      status: "failed",
+      error: { code: "INTERNAL", message: "服务内部错误" },
+    };
+    return { content: toText(payload) };
+  }
+}
+
+/**
+ * 组装一个 MCP Server：tools/list 与 tools/call 两个 handler。
+ *
+ * SDK 把 `Server` 标为 deprecated，建议用 `McpServer`。这里**有意**用底层 `Server`：
+ * `McpServer` 会把 `arguments` 交给 zod 的 `safeParse` 做类型转换与剥键（D-21）。
+ */
+/* eslint-disable @typescript-eslint/no-deprecated -- 见上：绕过 zod 是 D-21 的前提 */
+export function buildMcpServer(app: PorticoMcpApp): Server {
+  const server = new Server(
+    { name: "portico", version: "0.0.0" },
+    {
+      capabilities: { tools: {} },
+      instructions:
+        "企业业务能力网关。可查询订单、更新客户备注。" +
+        "所有结果都已按调用人的授权范围过滤；不要尝试通过参数扩大可见范围。",
+    },
+  );
+  /* eslint-enable @typescript-eslint/no-deprecated */
+
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: app.listTools() }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const args = request.params.arguments ?? {};
+
+    if (request.params.name === CONTROL_TOOL_LIST_CAPABILITIES) {
+      try {
+        const actor = app.actorFromHeaders(headersFromExtra(extra));
+        return {
+          content: toText({ capabilities: app.listCapabilities(actor) }),
+        };
+      } catch (error) {
+        if (error instanceof PorticoError) {
+          return {
+            content: toText({
+              status: "failed",
+              error: { code: error.code, message: error.message },
+            }),
+          };
+        }
+        return {
+          content: toText({
+            status: "failed",
+            error: { code: "INTERNAL", message: "服务内部错误" },
+          }),
+        };
+      }
+    }
+
+    const binding = app.toolFor(request.params.name);
+    if (binding === undefined) {
+      return {
+        content: toText({
+          status: "failed",
+          error: { code: "VALIDATION_ERROR", message: `未知工具：${request.params.name}` },
+        }),
+      };
+    }
+
+    return runTool(app, extra, binding.capabilityId, args);
+  });
+
+  return server;
+}
+
+// ---- 启动 ----
+
+export interface McpServerConfig {
+  readonly gatewaySecret: string;
+  readonly orgId: string;
+  readonly host: string;
+  readonly port: number;
+}
+
+/** 排队监听地址：默认只绑本机，避免把没有 TLS 的适配器暴露到网络上（⑨）。 */
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 8099;
+
+/** 密钥最短长度。太短的共享密钥等于没有。 */
+export const MIN_SECRET_LENGTH = 16;
+
+/**
+ * 从环境变量读配置。缺失或不合规时抛错，由 main 捕获后以退出码 1 结束。
+ *
+ * 对应 Python 的 create_app_from_env（那里用 SystemExit）。
+ */
+export function readConfigFromEnv(env: Record<string, string | undefined>): McpServerConfig {
+  const gatewaySecret = env["PORTICO_GATEWAY_SECRET"] ?? "";
+  if (gatewaySecret === "") {
+    throw new ValidationError(
+      "未配置 PORTICO_GATEWAY_SECRET。\n" +
+        "该密钥必须在 Obot 的 MCP Server 配置中作为静态 header 一同设置，\n" +
+        "用来证明请求确实来自网关——X-Obot-* 归属头本身没有签名。",
+    );
+  }
+  if (gatewaySecret.length < MIN_SECRET_LENGTH) {
+    throw new ValidationError(
+      `PORTICO_GATEWAY_SECRET 太短（至少 ${String(MIN_SECRET_LENGTH)} 个字符）。` +
+        "过短的共享密钥可被暴力猜测，等于没有这道防线。",
+    );
+  }
+
+  const rawPort = env["PORTICO_PORT"] ?? String(DEFAULT_PORT);
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) {
+    throw new ValidationError(`PORTICO_PORT 不是合法端口：${rawPort}`);
+  }
+
+  return {
+    gatewaySecret,
+    orgId: env["PORTICO_ORG_ID"] ?? "org-demo",
+    host: env["PORTICO_HOST"] ?? DEFAULT_HOST,
+    port,
+  };
+}

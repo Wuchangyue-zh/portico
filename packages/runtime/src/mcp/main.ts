@@ -1,0 +1,115 @@
+/**
+ * MCP 服务的启动入口。
+ *
+ * 与端口、密钥、地址相关的校验都在这里收口：缺密钥、密钥过短、端口非法
+ * 一律以退出码 1 结束，**不是**带着默认值继续跑。默认放行比启动失败危险得多。
+ */
+import type { Server } from "node:http";
+
+import { PorticoError } from "../errors.ts";
+import { createMcpHttpServer, listen } from "./http.ts";
+import type { McpServerConfig, PorticoMcpApp } from "./server.ts";
+import { readConfigFromEnv } from "./server.ts";
+
+export interface RunningMcpServer {
+  readonly server: Server;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+/**
+ * 启动服务并等它真的开始监听。
+ *
+ * `port` 传 0 时由系统分配（测试与 smoke 用），返回值里带真实端口。
+ */
+export async function startMcpServer(options: {
+  readonly app: PorticoMcpApp;
+  readonly config: McpServerConfig;
+  readonly port?: number;
+}): Promise<RunningMcpServer> {
+  const server = createMcpHttpServer({ app: options.app });
+  const { host, port } = await listen(server, options.config.host, options.port ?? options.config.port);
+
+  return {
+    server,
+    host,
+    port,
+    url: `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${String(port)}/mcp`,
+    close: async (): Promise<void> => {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+        // 关闭所有 keep-alive 连接，否则 close 会一直等下去
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+export interface MainOptions {
+  /** 由调用方注入（runtime 不依赖 mock 适配器）。 */
+  readonly buildApp: (config: McpServerConfig) => PorticoMcpApp;
+  /** 便于测试注入；默认读 process.env。 */
+  readonly env?: Record<string, string | undefined>;
+  readonly log?: (message: string) => void;
+  /** 覆盖端口（0 表示随机）。 */
+  readonly port?: number;
+}
+
+/**
+ * 进程入口。返回退出码：0 表示正常启动并已关闭，1 表示配置有误。
+ *
+ * 对应 Python 的 main() + SystemExit：缺密钥时不是"先跑起来再说"，
+ * 而是立刻退出——否则任何人都能伪造身份头。
+ */
+export async function main(options: MainOptions): Promise<number> {
+  const env = options.env ?? process.env;
+  const log =
+    options.log ??
+    ((message: string): void => {
+      console.log(message);
+    });
+
+  let config: McpServerConfig;
+  try {
+    config = readConfigFromEnv(env);
+  } catch (error) {
+    const message = error instanceof PorticoError ? error.message : String(error);
+    console.error(message);
+    return 1;
+  }
+
+  let app: PorticoMcpApp;
+  try {
+    app = options.buildApp(config);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+
+  const running = await startMcpServer({ app, config, ...(options.port === undefined ? {} : { port: options.port }) });
+  log(`portico MCP 服务已启动：${running.url}（org=${app.orgId}）`);
+
+  // 收到信号后优雅关闭：Windows 上 SIGTERM 不可用，只挂 SIGINT
+  const shutdown = (): void => {
+    void running.close().then(
+      () => {
+        process.exitCode = 0;
+      },
+      () => {
+        process.exitCode = 1;
+      },
+    );
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
+  return 0;
+}

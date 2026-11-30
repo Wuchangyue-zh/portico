@@ -7,5 +7,6 @@
 export * from "./canonical.ts";
 export * from "./erp.ts";
 export * from "./crm.ts";
+export * from "./mcp-demo.ts";
 
 export const PACKAGE_ID = "@portico/mock-legacy" as const;

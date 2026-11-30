@@ -59,7 +59,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck
-        run: pnpm -r typecheck
+        run: pnpm typecheck
 
       - name: Lint
         run: pnpm lint
@@ -70,3 +70,9 @@ jobs:
       # 证明「源码由 Node 直接运行、不加构建步骤」这条约定仍然成立
       - name: Smoke (node runs .ts directly)
         run: pnpm smoke:node
+
+      # 验收标准 §9 第 3 条：真实 MCP 客户端经 streamable HTTP 连上 TS 服务，
+      # 列出工具、一次带身份的调用成功、一次越权调用被拒。
+      # 服务在脚本内部启动与关闭（0 端口），不残留进程。
+      - name: Smoke (MCP over streamable HTTP)
+        run: pnpm smoke:mcp
