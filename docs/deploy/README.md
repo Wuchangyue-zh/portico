@@ -225,6 +225,7 @@ docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
 - **回滚代码**：数据库已经升到新版本后，旧代码会拒绝启动。所以回滚代码前，要么同时回退数据库（需要人工处理），要么只做前滚修复。
 - **uncertain 记录**：写操作超时后结果未知，这类记录不会被自动清理，需要人工核对（核对工具排在 M1）。
 - **生产环境的数据库角色**：见 `packages/store-postgres/sql/roles.sql`，尚未实测。
+- **换行符**：仓库强制 `*.sql` 使用 LF。如果你在加这条规则之前已用 CRLF 克隆了仓库，`git status` 可能会显示迁移文件有改动（只是换行不同），执行一次 `git checkout -- packages/store-postgres/migrations/` 即可。迁移的 checksum 不受换行影响。
 
 ## 5. 已知的坑
 
