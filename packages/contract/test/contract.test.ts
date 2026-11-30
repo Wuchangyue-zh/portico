@@ -4,8 +4,12 @@
  * 只测试"正确的东西能通过"是没用的——真正的价值在于拦住那些看起来合理、
  * 实际上会让权限体系失效的声明。下面每一条都对应一个曾经被写松过的角度。
  *
- * 对应 poc/tests/test_contract.py（30 项）。测试名与 Python 版逐一对应；
- * 参数化用例用 it.each，id 格式与 pytest 一致（test_xxx[case]）。
+ * 对应 poc/tests/test_contract.py（30 项）。测试名与 Python 版逐一对应。
+ *
+ * 关于命名：pytest 把参数化用例渲染成 `test_xxx[case]` 一个字符串；Vitest 把
+ * describe 与 it 两级拼起来，等价的名字是
+ *   `test_contract.py > test_invalid_documents_are_rejected > 纯读能力声明了副作用`。
+ * 两者形式不同、对应关系一一相同，评审时按 case 名对照即可。
  *
  * 未移植：test_registry_rejects_silent_overwrite —— 它依赖 CapabilityRegistry，
  * 而注册中心属于 @portico/runtime，安排在第 3 步，测试名保持不变。
@@ -206,6 +210,88 @@ describe("test_contract.py", () => {
     });
   });
 
+  /**
+   * 路径黄金测试（D-10）：22 个用例逐一断言 violations 的 path 列表，顺序也算。
+   *
+   * 期望值不是手抄的：在本机用 Python 的 jsonschema 对同一批变更跑
+   * `sorted(iter_errors(...), key=lambda e: list(e.path))`，再取
+   * `"/".join(path) or "<root>"`，把输出原样粘到这里。生成脚本只读 poc/ 与
+   * specs/，没有改动它们。
+   */
+  const expectedPaths: Readonly<Record<string, readonly string[]>> = {
+    "纯读能力声明了副作用": ["risk_level", "side_effect"],
+    "写入但没声明幂等": ["<root>"],
+    "不可幂等写入却不是高影响": ["risk_level"],
+    "数据范围允许 fail-open": ["data_scope/fail_closed"],
+    "无身份语义却处理敏感数据": ["data_classification"],
+    "可信 Header 没说明防绕过": ["actor_propagation"],
+    "deprecated 却没给迁移路径": ["<root>"],
+    "capability_id 大小写混乱": ["capability_id"],
+    "缺业务责任人联系方式": ["owner"],
+    "字段名拼写错误": ["<root>"],
+    "写入不记录最终状态": ["audit_policy/record_status"],
+    "版本号不是 SemVer": ["version"],
+    "超时超过上限": ["timeout_ms"],
+    "输出数组未声明元素结构": ["output_schema/properties/tags"],
+    "输出数组元素字段缺少说明": ["output_schema/properties/tags/items/properties/name"],
+    "输出字段缺少 description": ["output_schema/properties/note_id"],
+    "输出字段缺少 type": ["output_schema/properties/note_id"],
+    "高影响能力暴露给 Code Mode": ["code_mode/exposed"],
+    "写操作暴露给 Code Mode 却不限调用次数": ["code_mode"],
+    "暴露给 Code Mode 却未声明结果可见性": ["code_mode"],
+    "restricted 数据允许原样回传模型": ["code_mode/result_visibility"],
+    "code_mode 字段拼写错误": ["code_mode"],
+  };
+
+  describe("test_invalid_documents_report_the_same_paths_as_python", () => {
+    it.each(invalidCases)("%s", (caseName, mutate) => {
+      const data = base();
+      mutate(data);
+
+      let thrown: unknown;
+      try {
+        validateContract(data);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBeInstanceOf(InvalidContract);
+      const violations = (thrown as InvalidContract).details["violations"] as {
+        path: string;
+        message: string;
+      }[];
+      const expected = expectedPaths[caseName];
+      if (expected === undefined) {
+        throw new Error(`用例「${caseName}」缺少 Python 期望路径`);
+      }
+
+      // 连带断言违规数量：Ajv 的 if 附带错误如果漏过滤，这里会多出条目。
+      expect(violations.map((violation) => violation.path)).toEqual(expected);
+    });
+  });
+
+  it("D-10 多个多余键：Ajv 每个键报一条，Python 合并为一条", () => {
+    // Python：1 条 "Additional properties are not allowed ('data_classifcation', 'timeout' ...)"，路径 <root>。
+    // Ajv：每个多余键各报一条，路径同样是 <root>。只接受"数量不同、路径口径相同"这一处差异。
+    const data = base();
+    data["data_classifcation"] = "internal";
+    data["timeout"] = 1;
+
+    let thrown: unknown;
+    try {
+      validateContract(data);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(InvalidContract);
+    const violations = (thrown as InvalidContract).details["violations"] as {
+      path: string;
+      message: string;
+    }[];
+    expect(violations.map((violation) => violation.path)).toEqual(["<root>", "<root>"]);
+  });
+
   it("test_error_message_points_at_the_field", () => {
     // 报错必须指到具体字段，否则契约评审会变成猜谜。
     const data = base();
@@ -277,5 +363,99 @@ describe("test_contract.py", () => {
     expect(() => {
       validateContract(data);
     }).not.toThrow();
+  });
+
+  // ---- 访问器的 fail-closed：情况不明时必须炸，不能猜 ----
+
+  it("requiresDataScope 字段缺失时抛错（不默认放行）", () => {
+    // 对应 Python 的 KeyError。写成 Boolean(undefined) 会得到 false，
+    // 等于把"没写"当成"不需要数据范围"，policy 与 registry 会直接放行。
+    const data = base();
+    delete asObject(data["permission"])["requires_data_scope"];
+
+    const contract = new CapabilityContract(data);
+    expect(() => contract.requiresDataScope).toThrow(TypeError);
+  });
+
+  it("requiresDataScope 不是布尔值时抛错", () => {
+    const data = base();
+    asObject(data["permission"])["requires_data_scope"] = "true";
+
+    const contract = new CapabilityContract(data);
+    expect(() => contract.requiresDataScope).toThrow(TypeError);
+  });
+
+  it("resultVisibility 已暴露但字段缺失时抛错", () => {
+    const data = base();
+    delete asObject(data["code_mode"])["result_visibility"];
+
+    const contract = new CapabilityContract(data);
+    expect(contract.codeModeExposed).toBe(true);
+    expect(() => contract.resultVisibility).toThrow(TypeError);
+  });
+
+  it("resultVisibility 未暴露时返回 null（不适用，而不是缺失）", () => {
+    const data = base();
+    data["code_mode"] = { exposed: false };
+    data["risk_level"] = "high_impact";
+    delete asObject(data["code_mode"])["result_visibility"];
+
+    const contract = new CapabilityContract(data);
+    expect(contract.resultVisibility).toBeNull();
+  });
+
+  it("versionTuple 遇到不是三段数字的版本号时抛错", () => {
+    // 悄悄补 0 会让 "1.0" 与 "1.0.0" 参与同一个比较，改变 latest 的选择结果。
+    for (const version of ["1.0", "1.0.0-rc.1", "1.0.x", "1.0.0.0"]) {
+      const data = base();
+      data["version"] = version;
+
+      const contract = new CapabilityContract(data);
+      expect(() => contract.versionTuple, version).toThrow(TypeError);
+    }
+  });
+
+  it("versionTuple 正常解析三段版本号", () => {
+    expect(loadContract(join(EXAMPLES, "erp.order.search.json")).versionTuple).toEqual([1, 2, 0]);
+  });
+
+  // ---- D-08：深拷贝 + 深度冻结 ----
+
+  it("D-08 修改调用方传入的原对象不影响契约", () => {
+    // Python 的 dataclass(frozen=True) 只冻结字段绑定，raw 仍指向调用方传入的 dict；
+    // TS 版构造时深拷贝，与调用方对象彻底脱钩。
+    const data = base();
+    const contract = new CapabilityContract(data);
+
+    data["capability_id"] = "crm.customer.delete";
+    asObject(data["permission"])["platform_permission"] = "crm.customer.delete";
+
+    expect(contract.capabilityId).toBe("crm.customer.update_note");
+    expect(contract.platformPermission).toBe("crm.customer.write");
+  });
+
+  it("D-08 修改 raw 与其内层都会抛错", () => {
+    const contract = new CapabilityContract(base());
+
+    expect(Object.isFrozen(contract.raw)).toBe(true);
+    expect(Object.isFrozen(contract.raw["permission"])).toBe(true);
+
+    expect(() => {
+      (contract.raw as Record<string, unknown>)["status"] = "published";
+    }).toThrow(TypeError);
+
+    expect(() => {
+      asObject(contract.raw["permission"] as JsonValue)["platform_permission"] = "crm.customer.delete";
+    }).toThrow(TypeError);
+  });
+
+  it("D-08 summary() 返回的 input_schema 是冻结引用，修改会抛错", () => {
+    const contract = loadContract(join(EXAMPLES, "erp.order.search.json"));
+    const summary = contract.summary();
+
+    expect(Object.isFrozen(summary.input_schema)).toBe(true);
+    expect(() => {
+      (summary.input_schema as Record<string, unknown>)["type"] = "array";
+    }).toThrow(TypeError);
   });
 });

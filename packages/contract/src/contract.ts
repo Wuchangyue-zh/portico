@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { AnySchema, ValidateFunction } from "ajv";
+import type { AnySchema, ErrorObject, ValidateFunction } from "ajv";
 import { Ajv2020 } from "ajv/dist/2020.js";
 
 import { InvalidContract, ValidationError } from "./errors.ts";
@@ -33,7 +33,7 @@ const DEFAULT_SCHEMA_PATH = resolve(
 );
 
 /**
- * Ajv 选项：
+ * Ajv 选项（契约本身的校验）：
  *   - 2020-12 方言，与 Python 版的 jsonschema Draft 2020-12 一致；
  *   - strict 打开，schema 写错时在编译期就炸，而不是被静默忽略；
  *   - D-01 / D-06：迁移期不校验 format。Python 的 jsonschema 默认只把 format
@@ -51,6 +51,14 @@ const AJV_OPTIONS = {
   validateFormats: false,
 } as const;
 
+/**
+ * 入参校验的 Ajv 选项。与契约校验刻意分开：
+ *   - allErrors 关闭：入参来自模型，不可信。开 allErrors 会让一个恶意构造的对象
+ *     触发大量错误收集（成本随错误数线性增长），而且 Python 版也只报第一个错误。
+ *   - 其余选项沿用，保证 format 处理（D-01）与 strict 口径一致。
+ */
+const INPUT_AJV_OPTIONS = { ...AJV_OPTIONS, allErrors: false } as const;
+
 /** 契约 schema 的路径。可用 PORTICO_CAPABILITY_SCHEMA 覆盖（与 Python 版同一机制）。 */
 function schemaPath(): string {
   const override = process.env["PORTICO_CAPABILITY_SCHEMA"];
@@ -64,13 +72,67 @@ function validator(): ValidateFunction {
   return ajv.compile(schema);
 }
 
-/** Ajv 的 instancePath 是 "/a/b" 形式；Python 版用 "a/b"，根为 "<root>"。 */
+/**
+ * Ajv 的 instancePath 是 JSON Pointer（"/a/b"）；Python 版用 "a/b"，根为 "<root>"。
+ * 还原 ~1 → "/"、~0 → "~"（RFC 6901；顺序不能反，否则 "~01" 会被错解）。
+ */
+function pointerSegments(instancePath: string): string[] {
+  if (instancePath === "") {
+    return [];
+  }
+  const body = instancePath.startsWith("/") ? instancePath.slice(1) : instancePath;
+  return body.split("/").map((segment) => segment.replaceAll("~1", "/").replaceAll("~0", "~"));
+}
+
 function toFieldPath(instancePath: string): string {
-  return instancePath === "" ? "<root>" : instancePath.replace(/^\//, "");
+  const joined = pointerSegments(instancePath).join("/");
+  // Python 版写的是 `"/".join(...) or "<root>"`：空路径与"键名为空字符串"都落到 <root>。
+  return joined === "" ? "<root>" : joined;
+}
+
+/** 按 Unicode 码点比较。JS 的 `<` 比的是 UTF-16 码元，遇到星平面字符会与 Python 的 str 排序不一致。 */
+function compareCodePoints(left: string, right: string): number {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const x = a[index]?.codePointAt(0) ?? 0;
+    const y = b[index]?.codePointAt(0) ?? 0;
+    if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return a.length - b.length;
+}
+
+const NUMERIC_SEGMENT = /^\d+$/;
+
+/**
+ * 路径排序，对应 Python 的 `sorted(errors, key=lambda e: list(e.path))`：
+ *   - 逐段比较；两段都是数字时按数值比（数组下标），否则按码点比；
+ *   - 前缀相同时段数少的排前面。
+ * 不能用 localeCompare：它受 locale 影响，`_`、`/`、大小写的顺序也都与码点不同。
+ */
+function comparePaths(left: string, right: string): number {
+  const a = pointerSegments(left);
+  const b = pointerSegments(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const x = a[index] ?? "";
+    const y = b[index] ?? "";
+    const result =
+      NUMERIC_SEGMENT.test(x) && NUMERIC_SEGMENT.test(y)
+        ? Number(x) - Number(y)
+        : compareCodePoints(x, y);
+    if (result !== 0) {
+      return result;
+    }
+  }
+  return a.length - b.length;
 }
 
 function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== "object") {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
     return value;
   }
   Object.freeze(value);
@@ -124,8 +186,15 @@ export class CapabilityContract {
   }
 
   get versionTuple(): readonly [number, number, number] {
-    const [major = 0, minor = 0, patch = 0] = this.version.split(".").map(Number);
-    return [major, minor, patch];
+    // 对应 Python 的 `tuple(int(p) for p in version.split("."))`：不是三段数字就直接报错，
+    // 不能悄悄补 0——"1.0" 被当成 1.0.0 参与比较会改变 latest 的选择结果。
+    const parts = this.version.split(".");
+    const isNumeric = (part: string | undefined): boolean =>
+      part !== undefined && /^(0|[1-9]\d*)$/.test(part);
+    if (parts.length !== 3 || !parts.every(isNumeric)) {
+      throw new TypeError(`契约 ${String(this.raw["capability_id"])} 的版本号不是三段数字：${this.version}`);
+    }
+    return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
   }
 
   get status(): string {
@@ -153,7 +222,16 @@ export class CapabilityContract {
   }
 
   get requiresDataScope(): boolean {
-    return Boolean(this.#section("permission")["requires_data_scope"]);
+    // 对应 Python 的 self.raw["permission"]["requires_data_scope"]（缺失即 KeyError）。
+    // 不能写成 Boolean(...)：布尔化会把"没写"变成 false，等于默认放行。
+    // policy 与 registry 都靠它做 fail-closed 判定，情况不明时必须炸，不能猜。
+    const value = this.#section("permission")["requires_data_scope"];
+    if (typeof value !== "boolean") {
+      throw new TypeError(
+        `契约 ${this.capabilityId} 的 permission.requires_data_scope 缺失或不是布尔值`,
+      );
+    }
+    return value;
   }
 
   // ---- 第二层：数据范围 ----
@@ -216,10 +294,18 @@ export class CapabilityContract {
 
   get resultVisibility(): string | null {
     if (!this.codeModeExposed) {
+      // 未暴露给 Code Mode：可见性无从谈起，按"不适用"返回 null。
       return null;
     }
-    const value = this.#section("code_mode")["result_visibility"] as string | undefined;
-    return value ?? null;
+    // 已暴露时必须声明（schema 的 allOf 也这么要求）。缺失就炸，不用 null 掩盖——
+    // 网关据它决定结果能不能原样回传给模型，猜错等于把受限数据送进模型上下文。
+    const value = this.#section("code_mode")["result_visibility"];
+    if (typeof value !== "string") {
+      throw new TypeError(
+        `契约 ${this.capabilityId} 暴露给 Code Mode 但未声明 code_mode.result_visibility`,
+      );
+    }
+    return value;
   }
 
   // ---- 变更 ----
@@ -242,22 +328,31 @@ export class CapabilityContract {
   }
 }
 
-/** 按 specs/capability.schema.json 校验。失败抛 InvalidContract，附带字段路径。 */
+/**
+ * 按 specs/capability.schema.json 校验。失败抛 InvalidContract，附带字段路径。
+ *
+ * violations 的口径与 Python 版一致（D-10），只保证 path 列表、排序与违规数量等价：
+ *   - 丢掉 `keyword === "if"` 的错误。Ajv 在 `if/then` 的 then 失败时会额外附带一条
+ *     "must match \"then\" schema" 的 if 错误；jsonschema 只报真正的子错误。
+ *   - 排序按路径逐段比较（见 comparePaths），不用 localeCompare。
+ */
 export function validateContract(data: RawContract): void {
   const validate = validator();
   if (validate(data)) {
     return;
   }
 
-  const errors = [...(validate.errors ?? [])].sort((a, b) =>
-    a.instancePath.localeCompare(b.instancePath),
-  );
+  const errors = (validate.errors ?? [])
+    .filter((error: ErrorObject) => error.keyword !== "if")
+    .sort((left: ErrorObject, right: ErrorObject) =>
+      comparePaths(left.instancePath, right.instancePath),
+    );
   const violations = errors.map((error) => ({
     path: toFieldPath(error.instancePath),
     message: error.message ?? "",
   }));
 
-  throw new InvalidContract(`能力契约不合规，共 ${String(errors.length)} 处问题`, {
+  throw new InvalidContract(`能力契约不合规，共 ${String(violations.length)} 处问题`, {
     details: { violations },
   });
 }
@@ -273,22 +368,49 @@ export function loadContracts(paths: Iterable<string>): CapabilityContract[] {
 }
 
 /**
+ * 入参校验器的缓存。
+ *
+ * 注册中心在注册时预编译一次（编译失败说明契约写坏了，属于发布期错误），
+ * 之后每次调用直接复用。用 WeakMap 以契约对象为键：契约是不可变的，
+ * 同一个契约永远对应同一个校验器；契约被回收时缓存自动释放。
+ */
+const inputValidators = new WeakMap<CapabilityContract, ValidateFunction>();
+
+/**
+ * 编译并缓存契约的入参校验器。
+ *
+ * 每次编译都新建 Ajv 实例：同一实例重复编译带 `$id` 的 schema 会抛
+ * "already exists"（契约的 input_schema 允许带 $id）。实例的开销只在注册时付一次。
+ */
+export function compileInputValidator(contract: CapabilityContract): ValidateFunction {
+  const cached = inputValidators.get(contract);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const ajv = new Ajv2020(INPUT_AJV_OPTIONS);
+  // 契约是冻结的，交给 Ajv 之前先深拷贝，避免 Ajv 内部对 schema 的任何写入踩到冻结对象
+  const validate = ajv.compile(structuredClone(contract.inputSchema) as AnySchema);
+  inputValidators.set(contract, validate);
+  return validate;
+}
+
+/**
  * 按契约的 inputSchema 校验入参。
  *
  * 注意：这里**不做**权限判断。入参合法不等于有权调用，两者是不同层的事，
  * 混在一起会让人以为"schema 过了就是安全的"。
  */
 export function validateInput(contract: CapabilityContract, params: RawContract): void {
-  const ajv = new Ajv2020(AJV_OPTIONS);
-  // 契约是冻结的，交给 Ajv 之前先深拷贝，避免 Ajv 内部对 schema 的任何写入踩到冻结对象
-  const validate = ajv.compile(structuredClone(contract.inputSchema) as AnySchema);
+  const validate = compileInputValidator(contract);
   if (validate(params)) {
     return;
   }
 
   const first = validate.errors?.[0];
-  const path = toFieldPath(first?.instancePath ?? "");
-  throw new ValidationError(`入参不合法：${path} — ${first?.message ?? ""}`, {
-    details: { field: path, capability_id: contract.capabilityId },
+  const field = toFieldPath(first?.instancePath ?? "");
+  throw new ValidationError(`入参不合法：${field} — ${first?.message ?? ""}`, {
+    details: { field, capability_id: contract.capabilityId },
+    cause: first,
   });
 }

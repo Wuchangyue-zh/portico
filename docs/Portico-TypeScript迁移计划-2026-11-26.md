@@ -1,6 +1,6 @@
 # Portico TypeScript 迁移计划
 
-> 日期：2026-11-26 · 状态：**计划，尚未动工**
+> 日期：2026-11-26 · 状态：**进行中**（第 0–2 步已完成，第 3 步待评审后开工；进度见 §11）
 > 决策：Portico 自身改用 TypeScript（Node.js），许可证为 Apache-2.0（见 [规划修订 V1.2](Portico-规划修订-V1.2-2026-11-26.md) §13）
 > 范围：把 `poc/`（Python）**等价移植**到 TypeScript。迁移期间**不加新功能**。
 > 工期均为估算。
@@ -41,25 +41,27 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 用途 | 选型 | 说明 |
 |---|---|---|
 | 语言 | TypeScript，`strict` 模式 | Runtime 是安全关键代码，不用纯 JS |
-| 运行时 | Node.js 当前 LTS | — |
+| 运行时 | Node.js：开发推荐 26.13.1（Active LTS），最低支持 24.18 | 源码通过 Node 原生类型擦除直接运行（见 §11） |
 | 包管理 | pnpm workspaces | 多包仓库 |
 | 测试 | Vitest | — |
+| 测试构建工具 | vite | Vitest 的 peer |
 | JSON Schema | Ajv（2020-12 方言） | Python 版用 jsonschema Draft 2020-12，两边方言一致 |
 | MCP | 官方 TypeScript SDK `@modelcontextprotocol/sdk` | 对应 Python 版的 FastMCP；传输方式同为 streamable HTTP |
+| 模式校验 | zod 4 | `@modelcontextprotocol/sdk` 1.x 的必需 peer；迁移期锁定 SDK 1.x（v2 已改用 Standard Schema） |
 | 加密 | `node:crypto`（HMAC-SHA256、`timingSafeEqual`） | 不引入第三方加密库 |
 
 ## 5. 模块对应关系
 
 | Python（`poc/src/portico_poc/`） | TypeScript | 移植要点 |
 |---|---|---|
-| `errors.py` | `runtime/src/errors.ts` | 错误码与 `http_status` 保持一致；`to_dict` 改为 `toJSON` |
+| `errors.py` | `contract/src/errors.ts`（runtime 只重新导出，不重新定义；见 §11） | 错误码与 `http_status` 保持一致；`to_dict` 改为 **`toDict`**（不用 `toJSON`：`JSON.stringify` 会自动调用 `toJSON` 并传入键名，导致 trace_id 被悄悄写错） |
 | `contract.py` | `contract/src/` | 冻结的 dataclass 改为 `readonly` 类型加 `Object.freeze`；`with_status` 返回副本 |
 | `identity.py` | `runtime/src/identity.ts` | HMAC 令牌：签名比对用 `timingSafeEqual`，**比对前先确认长度一致**，否则会抛异常 |
 | `policy.py` | `runtime/src/policy.ts` | 默认拒绝、fail-closed、越权时显式报错而不是静默缩减范围，逐条对齐 |
 | `registry.py` | `runtime/src/registry.ts` | 发现即鉴权；同一 id+version 禁止覆盖 |
 | `gateway.py` | `runtime/src/gateway.ts` | 线程池超时改为 Promise 加 `AbortController`（见 §6 D-02） |
 | `adapters/base.py` | `runtime/src/adapter.ts` | `ExecutionContext` 增加 `signal: AbortSignal` |
-| `adapters/mock_erp.py` | `examples/mock-legacy/erp.ts` | 翻页游标：规范化 JSON 和 base64url 必须与 Python 语义一致（见下文） |
+| `adapters/mock_erp.py` | `examples/mock-legacy/erp.ts` | 翻页游标：规范化 JSON 和 base64url 必须与 Python 语义一致（见下文）。因第 2 批测试依赖，**第 3 步就完整移植**；翻页的 12 项测试仍在第 4 步移植 |
 | `adapters/mock_crm.py` | `examples/mock-legacy/crm.ts` | 幂等与乐观锁 |
 | `mcp_adapter/attribution.py` | `runtime/src/integrations/obot.ts` | Obot 归属头：保留，标为**可选集成** |
 | `mcp_adapter/server.py` | `runtime/src/mcp/server.ts` | 环境变量缺失时抛出错误，由 `main` 捕获后以退出码 1 结束（对应 Python 的 `SystemExit`） |
@@ -80,6 +82,13 @@ poc/                      Python 参考实现（迁移完成后删除）
 | D-02 | 超时取消：Python 线程无法真正终止（已知局限） | TS 版超时后通过 `AbortSignal` 通知适配器停止 | 新增：超时后适配器收到中止信号 |
 | D-03 | 两个 MCP 层测试依赖 FastMCP 的内部结构（`_tool_manager`） | 改为通过 SDK 客户端列出工具来断言 | 改写 `test_mcp_tools_are_registered` 和 `test_mcp_tool_accepts_cursor` |
 | D-04 | `monkeypatch.delenv` 改为 `vi.stubEnv` | 测试工具不同，语义相同 | `test_missing_secret_env_fails_loudly` |
+| D-05 | Python 侧已知缺陷：`poc/pyproject.toml` 没有声明 `mcp` 依赖 | 按冻结纪律不修；CI 显式安装并固定版本。TS 版的 package.json 依赖声明完整 | 无需测试 |
+| D-06 | Ajv 的 format 处理（D-01 的实现细节） | contract 包的 Ajv 不加载 ajv-formats，并关闭 format 校验，保证 strict 模式下编译不报错；不复用 MCP SDK 自带的 ajv / ajv-formats 实例 | 与 D-01 共用：格式错误的 date 字符串不被 schema 拦下（已对抗验证：开启 format 校验会在编译期报 unknown format） |
+| D-06a | Ajv strict 关闭 `strictRequired`、`strictTypes` 两条子规则 | `specs/capability.schema.json` 在 `allOf/then` 中用 `required` 引用父级属性，且 `properties` 处省略了 `type: "object"`。这两种写法合法，但会被 Ajv 的这两条子规则判为 schema 自身写错；`specs/` 不可改，因此只关这两条，其余 strict 检查保留。Python jsonschema 本身不做这类检查 | 契约测试全部通过即可覆盖。**第 2 轮评审确认：这两条只影响 schema 编写期的检查，不影响实例校验，契约不会因此被放宽；在 schema 层面仍比 Python 严格** |
+| D-07（预留） | 第 5 步：MCP SDK 如果在 MCP 层做了 Python FastMCP 没有的入参或出参校验（例如 format） | 到时登记并配测试，防止悄悄违反 D-01 | 第 5 步补充 |
+| D-08 | `CapabilityContract` 构造时深拷贝并深度冻结 | 比 Python `dataclass(frozen=True)` 更严格：Python 只冻结字段绑定，内层 dict 仍可修改，且会引用调用方传入的对象。TS 版内层同样不可修改，并与调用方对象脱钩。`summary().input_schema` 返回冻结引用，修改它会显式抛出 TypeError | 第 3 步前补：修改原对象不影响契约；修改 raw 内层抛错 |
+| D-09 | 访问器命名：TS 用 camelCase（如 `capabilityId`、`codeModeExposed`），`summary()` 输出和契约字段保持 snake_case 线格式 | TS 惯例；对外的线格式不变，返回给模型的内容与 Python 一致 | 现有测试覆盖 |
+| D-10 | 校验报错的文案与细节 | 两边只要求以下内容等价：violations 的 path 列表及排序、违规数量（已过滤 Ajv 的 `if` 附带错误）、validateInput 的 `field` 与 `capability_id`。以下差异接受：message 文案（Ajv 与 jsonschema 各用各的英文）；`additionalProperties` 有多个多余键时 Ajv 每个键报一条、jsonschema 合并为一条；入参有多处错误时，报出的第一条可能不同 | 22 个用例的路径黄金测试（期望值由本机 jsonschema 生成）+ 1 条多余键用例，断言当前行为 |
 
 ## 7. 测试移植清单（共 97 项）
 
@@ -135,6 +144,16 @@ poc/                      Python 参考实现（迁移完成后删除）
 |---|---|---|
 | 2026-11-26 | 第 0 步：Python 基线 | ✅ 本地 `python -m pytest` 97/97 通过，逐文件项数与 §7 一致；poc/ 未做任何修复 |
 | 2026-11-26 | 第 1 步：多包仓库骨架 | ✅ 已搭建（pnpm 10.28.0、strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes、类型感知 ESLint、Vitest projects、CI 同跑 pytest 与 TS）。评审结论：**有条件通过**，3 个阻断项（提交并打 tag、导入约定、Node 版本）在第 2 步开工前修正 |
+| 2026-11-26 | 第 0 步收尾 | ✅ 提交 `653dc86`（基线 + V1.2 文档），tag `poc-python-final` 指向该提交；未 push |
+| 2026-11-26 | 第 1 步修正（评审 B1–B3 及非阻断项） | ✅ 提交 `c7f46eb`：tsconfig 为 nodenext + erasableSyntaxOnly + allowImportingTsExtensions + rewriteRelativeImportExtensions + noEmit；`pnpm smoke:node` 在 Node 24.18.0 上跨包导入成功（pnpm 软链经 realpath 解析后不在 node_modules 下）；`.nvmrc` 为 `26.13.1`（核实为最新 26.x LTS）；CI 矩阵 24.18.0 / 26.13.1，并设 `permissions: contents: read`；Python 依赖固定为 mcp==1.28.1、jsonschema==4.26.0、pytest==9.0.1 |
+| 2026-11-26 | 第 2 步：@portico/contract | ✅ 提交 `a7fbf50`：errors、contract、validateInput 已移植；29 项测试与 pytest 逐一同名（22 个中文用例名经脚本逐字比对一致），外加 D-01 偏差测试；`test_registry_rejects_silent_overwrite` 推迟到第 3 步（runtime 测试，名称不变）；typecheck / lint / test（35）/ smoke 全部通过；Python 仍为 97/97 |
+| 2026-11-27 | 第 2 轮评审 | **有条件通过**。第 1 轮的 B1–B3 及两项非阻断项全部关闭。新阻断项两个，第 3 步前修正：**B2-1** violations 与 Python 不等价（Ajv 每个 `if/then` 失败会附带一条 `if` 错误；排序用了随 locale 变化的 localeCompare；JSON Pointer 未反转义）；**B2-2** `toJSON(traceId)` 会被 `JSON.stringify` 误调用，改名 `toDict`。同时修正：`requiresDataScope` 缺失时会默认放行，改为抛错；validateInput 改 `allErrors:false`（入参不可信）并补测试；注册时预编译 input_schema；开启 `noPropertyAccessFromIndexSignature`。评审更正了自己第 1 次运行的结论：contract.ts 中实际有 24 处 `as` 类型断言（不止 `as const`），无 any、无非空断言 |
+| 2026-11-27 | 第 3 步计划调整 | mock ERP/CRM 适配器提前到第 3 步完整移植（第 2 批测试依赖它们）；为避免包之间循环依赖，依赖 mock 的集成测试放在 `examples/mock-legacy/test`，纯单元测试留在 runtime |
+| 2026-11-27 | 第 2 轮阻断项修复（B2-1 / B2-2） | ✅ **实测**：修复前 22 个负例里有 **13 个**的 path 列表与 Python 不一致（评审推断 12 个，量级属实，差 1 个）；原因是 Ajv 每个 `if/then` 失败都多报一条 `<root>` 的 `if` 错误。改为过滤 `keyword === "if"`、逐段排序（数字段按数值、其余按码点、前缀短者在前）、JSON Pointer 反转义之后，22/22 完全一致（含顺序）。`toJSON` 改名 `toDict`，并加一条回归测试断言类上不存在 `toJSON` |
+| 2026-11-27 | 第 2 轮其它评审意见 | ✅ `requiresDataScope` 缺失/非布尔改为抛错；`resultVisibility` 已暴露却缺失时抛错、`versionTuple` 非三段数字抛错；validateInput 用独立 Ajv 实例（`allErrors:false`）并带 `cause`；D-08 加 `Object.isFrozen` 短路与两条测试；`noPropertyAccessFromIndexSignature` 开启；修正测试名格式注释。第 2 批用例数确认为 32 项（p01 4 + p02 5 + p04 10 + p06 5 + write_semantics 8） |
+| 2026-11-27 | 待办（第 6 步前） | 删除 poc/ 前，把 tag `poc-python-final` push 到远程（目前只在本地），建议改为附注 tag |
+| 2026-11-27 | 待办（M4） | 契约 schema 的默认路径依赖仓库目录结构；若发布到 npm，需把 specs 打进包内，或改为显式配置 |
+| 2026-11-26 | ESLint `dot-notation` | 开启 `allowIndexSignaturePropertyAccess`，契约原始字段可写成 `raw["capability_id"]`，便于与 Python 对照；已确认只放宽索引签名的访问 |
 | 2026-11-26 | TypeScript 版本 | 采用 **5.9.3**，不用 7.x：typescript-eslint 8.74.0 的 peer 要求 `<6.1.0`。待 typescript-eslint 支持 TS 7 后再升级（用户已确认） |
 | 2026-11-26 | 新增依赖 zod、vite | 接受：分别是 `@modelcontextprotocol/sdk` 的必需 peer 和 Vitest 5 的 peer（用户已确认） |
 | 2026-11-26 | 代码组织与运行方式（**修订**） | **源码由 Node 直接运行，暂不加构建步骤**：`module`/`moduleResolution` 为 `nodenext`；`erasableSyntaxOnly`（不用 enum、参数属性、带运行时代码的 namespace，错误码用 `as const`）；相对导入带 `.ts` 扩展名，开启 `rewriteRelativeImportExtensions`，将来产出 dist 时由 tsc 自动改写为 `.js`；`exports` 指向 `src/*.ts`。CI 冒烟测试 `pnpm smoke:node` 保证 Runtime 能用 `node` 直接运行（含跨包导入）。**分发形态（dist、npm、Docker）到第 6 步或 M4 再定**；发布到 npm 前必须加构建，因为 Node 不对 `node_modules` 内的 .ts 做类型擦除。此条取代同日稍早"编译到 dist + `.js` 后缀"的决定：评审指出 Node 原生类型擦除已能满足"一条命令启动"，而带 `.ts` 的写法日后加构建时可以被自动改写，迁移成本更低 |

@@ -24,6 +24,9 @@
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
+    // 索引签名（例如契约 raw 里的 snake_case 字段）只能用中括号访问，
+    // 免得把"字段名写错"伪装成"确实是索引签名"。
+    "noPropertyAccessFromIndexSignature": true,
     "noImplicitOverride": true,
     "noImplicitReturns": true,
     "noFallthroughCasesInSwitch": true,
