@@ -21,6 +21,15 @@ export const DEFAULT_STATEMENT_TIMEOUT_MS = 5_000;
 /** 默认连接池上限（设计 §12 第 8 条）。 */
 export const DEFAULT_POOL_MAX = 10;
 
+/**
+ * 建连超时：5 秒（§14 第 6 条）。
+ *
+ * 没有它时 pg-pool 会无限等（默认 0），而 `statement_timeout` **不覆盖建连阶段**。
+ * 数据库主机不可达或连接池被占满时，请求会一直挂着——这正是"过期快照覆盖已
+ * 完成结果"那个竞态的前提之一。
+ */
+export const DEFAULT_CONNECTION_TIMEOUT_MS = 5_000;
+
 const SCHEMA_PATTERN = /^[a-z_][a-z0-9_]*$/;
 
 /**
@@ -46,8 +55,109 @@ export interface StorePoolOptions {
   readonly schema?: string;
   readonly max?: number;
   readonly statementTimeoutMs?: number;
+  readonly connectionTimeoutMs?: number;
   /** 便于测试注入；生产环境不要用。 */
   readonly applicationName?: string;
+}
+
+/**
+ * 连接串解析后的一层包装（§14 第 7 条）。
+ *
+ * `new URL()` 在非法连接串上抛的 `ERR_INVALID_URL` 会把**完整原文**放进
+ * `err.input`，`util.inspect` 与 `JSON.stringify` 都会把它带出来——口令就在里面。
+ * `pg-connection-string` 自己会把这个字段改成 `*****REDACTED*****`，但不能指望
+ * 每个调用路径都经过它（例如我们自己想在构造池之前校验 DSN）。
+ * 所以这里先自己解析一次，失败时抛一个不含原文的错误。
+ */
+export function resolveConnectionString(connectionString: string): void {
+  try {
+    // 只用它做校验：协议与主机必须能被解析
+    const parsed = new URL(connectionString);
+    if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+      throw new Error("协议不是 postgres:// 或 postgresql://");
+    }
+  } catch {
+    // 有意不带 cause：原始错误的 input 属性里是整条连接串（含口令），
+    // 任何形式的透传都可能把它带到日志或终端里。
+    throw new Error(
+      "数据库连接串格式不合法（协议需为 postgres:// 或 postgresql://，且主机与端口可解析）。" +
+        "为避免泄露口令，这里不输出原文；请检查 .env 里的 PORTICO_DATABASE_URL。",
+    );
+  }
+}
+
+/**
+ * 把与连接串有关的错误脱敏成可以安全外抛/记日志的形状。
+ *
+ * 只保留"发生了什么"（错误类型 + 原始文案里去掉所有口令片段后的部分），
+ * 不保留 `input` / `connectionString` 这类会带出原文的自定义属性。
+ */
+export function redactConnectionError(error: unknown, connectionString?: string): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  const secrets = collectSecrets(connectionString, message);
+
+  let safe = message;
+  for (const secret of secrets) {
+    safe = safe.split(secret).join("*****");
+  }
+
+  const redacted = new Error(safe);
+  if (error instanceof Error) {
+    redacted.name = error.name;
+    // 不透传 stack：那里的 value 预览也可能带上原文
+    redacted.stack = `${redacted.name}: ${safe}`;
+  }
+  return redacted;
+}
+
+/**
+ * 从连接串与待脱敏文本里取出所有需要抹掉的字符串。
+ *
+ * 两处来源都要看：
+ *   - 已知的连接串（URL 解析出的口令 + 正则兜底，后者能处理口令里有裸 `@` 的情况）；
+ *   - 文本本身出现的 `scheme://user:pass@`（错误文案里可能嵌着另一条连接串）。
+ * 长的先替换：否则先把 `abc` 抹掉会让 `abcdef` 的剩余部分露出来。
+ */
+function collectSecrets(connectionString: string | undefined, text: string): string[] {
+  const secrets = new Set<string>();
+
+  const harvest = (candidate: string | undefined): void => {
+    if (candidate === undefined || candidate === "") {
+      return;
+    }
+    secrets.add(candidate);
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.password !== "") {
+        secrets.add(parsed.password);
+        try {
+          secrets.add(decodeURIComponent(parsed.password));
+        } catch {
+          // 口令里有非法百分号编码时忽略
+        }
+      }
+    } catch {
+      // 解析失败就走下面的正则
+    }
+    const match = /:\/\/([^:/@\s]+):([^@\s]*)@/.exec(candidate);
+    const password = match?.[2];
+    if (password !== undefined && password !== "") {
+      secrets.add(password);
+      try {
+        secrets.add(decodeURIComponent(password));
+      } catch {
+        // 同上
+      }
+    }
+  };
+
+  harvest(connectionString);
+  // 文本里出现的每一条连接串也一并收集
+  for (const found of text.match(/[a-z][a-z0-9+.-]*:\/\/[^\s"']+/gi) ?? []) {
+    harvest(found);
+  }
+
+  return [...secrets].sort((left, right) => right.length - left.length);
 }
 
 function positiveIntFromEnv(value: string | undefined, fallback: number): number {
@@ -70,17 +180,30 @@ export function poolMaxFromEnv(env: Record<string, string | undefined>): number 
 export class StorePool {
   readonly schema: string;
   readonly #pool: Pool;
+  /** 构造时用的 pg 配置。只读快照，供测试断言"参数确实生效"。 */
+  readonly poolOptions: Readonly<PoolConfig>;
 
   constructor(options: StorePoolOptions) {
     this.schema = assertSchemaName(options.schema ?? DEFAULT_SCHEMA);
 
+    // 先用我们自己的一层校验把非法 DSN 拦在构造池之前：
+    // 这样错误信息不会带上 new URL() 的 input 属性（里面有口令）。
+    resolveConnectionString(options.connectionString);
+
+    const statementTimeoutMs = options.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS;
     const config: PoolConfig = {
       connectionString: options.connectionString,
       max: options.max ?? DEFAULT_POOL_MAX,
-      // statement_timeout 由服务端强制；query_timeout 是驱动侧的兜底
-      statement_timeout: options.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS,
+      // 建连阶段的上限：statement_timeout 不覆盖这段
+      connectionTimeoutMillis: options.connectionTimeoutMs ?? DEFAULT_CONNECTION_TIMEOUT_MS,
+      // 服务端强制的语句超时
+      statement_timeout: statementTimeoutMs,
+      // 驱动侧兜底：与 statement_timeout 保持一致，避免两边不一致导致
+      // "服务端还没返回、驱动先放弃"的模糊状态
+      query_timeout: statementTimeoutMs,
       application_name: options.applicationName ?? "portico",
     };
+    this.poolOptions = Object.freeze({ ...config });
     this.#pool = new Pool(config);
 
     // 池里的错误事件必须有人监听，否则 socket 出错会变成未捕获异常打掉进程

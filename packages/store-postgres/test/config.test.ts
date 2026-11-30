@@ -6,7 +6,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { preflight, planStores } from "../src/index.ts";
+import { latestVersion, preflight, planStores } from "../src/index.ts";
+
+/** 仓库里最新的迁移版本号。用动态值，免得每加一个迁移就要改测试。 */
+const LATEST = latestVersion();
 import type { StorePool } from "../src/index.ts";
 
 const DSN = "postgresql://user:pass@localhost:5432/portico";
@@ -61,13 +64,13 @@ describe("preflight：连上库之后的检查", () => {
   });
 
   it("迁移已是最新：通过，版本号一致", async () => {
-    const result = await preflight(fakePool(1), {
+    const result = await preflight(fakePool(LATEST), {
       schema: "portico",
       env: {},
       probeSuperuser: () => Promise.resolve(false),
     });
 
-    expect(result.version).toBe(1);
+    expect(result.version).toBe(LATEST);
     expect(result.warnings).toEqual([]);
   });
 
@@ -82,7 +85,7 @@ describe("preflight：连上库之后的检查", () => {
   });
 
   it("开发环境下超级用户只告警", async () => {
-    const result = await preflight(fakePool(1), {
+    const result = await preflight(fakePool(LATEST), {
       schema: "portico",
       env: {},
       probeSuperuser: () => Promise.resolve(true),
@@ -94,7 +97,7 @@ describe("preflight：连上库之后的检查", () => {
 
   it("生产环境下超级用户拒绝启动", async () => {
     await expect(
-      preflight(fakePool(1), {
+      preflight(fakePool(LATEST), {
         schema: "portico",
         env: { PORTICO_ENV: "production" },
         probeSuperuser: () => Promise.resolve(true),

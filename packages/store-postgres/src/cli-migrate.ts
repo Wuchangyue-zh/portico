@@ -11,7 +11,7 @@
  *
  * 退出码：0 成功（含"已是最新"）；1 配置或执行失败。
  */
-import { StorePool, latestVersion, migrate } from "./index.ts";
+import { StorePool, latestVersion, migrate, redactConnectionError } from "./index.ts";
 
 async function main(): Promise<number> {
   const connectionString = process.env["PORTICO_DATABASE_URL"] ?? "";
@@ -44,8 +44,8 @@ async function main(): Promise<number> {
     }
     return 0;
   } catch (error) {
-    // 只输出错误文案：不放连接串，也不放任何 SQL 参数值
-    console.error(error instanceof Error ? error.message : String(error));
+    // 只输出脱敏后的文案：不放连接串，也不放任何 SQL 参数值
+    console.error(redactConnectionError(error, connectionString).message);
     return 1;
   } finally {
     await pool.close();

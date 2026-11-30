@@ -12,7 +12,7 @@
  */
 import { main } from "@portico/runtime";
 import { createDemoApp } from "@portico/mock-legacy";
-import { openStoresFromEnv } from "@portico/store-postgres";
+import { openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
 
 const log = (message: string): void => {
   console.error(message);
@@ -22,7 +22,7 @@ let stores;
 try {
   stores = await openStoresFromEnv(process.env, { logger: log });
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(redactConnectionError(error, process.env["PORTICO_DATABASE_URL"]).message);
   process.exitCode = 1;
   // 顶层 await 里不能 return，用一个显式的早退块
   stores = undefined;
