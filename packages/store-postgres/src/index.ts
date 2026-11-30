@@ -4,6 +4,7 @@
  * 只做 Portico 自身的持久化（审计、幂等）。业务数据仍归旧系统（ADR-004）。
  */
 export * from "./pool.ts";
+export * from "./checksum.ts";
 export * from "./migrate.ts";
 export * from "./audit.ts";
 export * from "./idempotency.ts";

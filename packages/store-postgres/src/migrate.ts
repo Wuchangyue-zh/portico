@@ -9,13 +9,13 @@
  * **会话级** advisory lock 把整次迁移串起来：拿到锁的跑完，另一个再跑时
  * 已经看不到待应用的迁移。
  */
-import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { PoolClient } from "pg";
 
+import { checksumMatches, checksumOf } from "./checksum.ts";
 import { DEFAULT_SCHEMA, assertSchemaName } from "./pool.ts";
 
 /** 迁移目录：本包的 migrations/。 */
@@ -77,8 +77,9 @@ export function loadMigrations(directory: string = MIGRATIONS_DIR): Migration[] 
     migrations.push({
       version,
       name,
-      // checksum 用**原文**算：换了 schema 占位符的内容也算"文件被改过"
-      checksum: createHash("sha256").update(raw, "utf8").digest("hex"),
+      // checksum 在计算前先把 CRLF 统一成 LF（§15 第 2 条 / S-10）：
+      // Windows 与 Linux 检出会给出不同字节，不归一就会把"没改过"误判成"改过"。
+      checksum: checksumOf(raw),
       sql: raw,
     });
   }
@@ -156,7 +157,8 @@ export async function migrate(
     for (const migration of migrations) {
       const existing = appliedByVersion.get(migration.version);
       if (existing !== undefined) {
-        if (existing.checksum !== migration.checksum) {
+        // 兼容旧记录：先比规范化结果，再比原始字节（旧库可能是按 CRLF 记的）
+        if (!checksumMatches(existing.checksum, migration.sql)) {
           throw new MigrationChecksumError(migration.version, migration.name);
         }
         skipped.push(migration.version);

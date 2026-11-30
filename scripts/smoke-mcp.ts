@@ -41,9 +41,13 @@ function attribution(user: string, groups: string): Record<string, string> {
 
 interface ToolPayload {
   readonly status?: string;
-  readonly result?: { readonly rows?: { readonly region: string }[] };
+  readonly result?: {
+    readonly rows?: { readonly region: string }[];
+    readonly new_version?: number;
+  };
   readonly error?: { readonly code?: string };
   readonly capabilities?: { readonly capability_id: string }[];
+  readonly trace_id?: string;
 }
 
 function payloadOf(result: unknown): ToolPayload {
@@ -213,27 +217,96 @@ async function runChecks(): Promise<void> {
     check(status === 401, `伪造身份未被 401 拒绝，实际：${String(status)}`);
   }
 
-  // ---- 6. PG 模式：从审计表里查到这次调用 ----
+  // ---- 6. PG 模式：按**本次调用**的 trace 查审计（§15 第 3 条 / S-9）----
   if (USE_DB) {
-    const events = await stores.audit.list({ orgId: ORG_ID, actorId: "U-1001" });
-    const outcomes = events.filter(
-      (event) =>
-        event.capabilityId === "erp.order.search" &&
-        event.phase === "outcome" &&
-        event.resultStatus === "succeeded",
+    // 只读：工具返回里带着本次的 trace_id，直接用它查，不再"取最近一条"
+    const readPayload = payloadOf(
+      await withSession(server.url, attribution("U-1001", "portico-sales-south"), (client) =>
+        client.callTool({
+          name: "erp_order_search",
+          arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+        }),
+      ),
     );
-    const last = outcomes.at(-1);
-    if (last === undefined) {
-      failures.push("PG 模式：审计表里查不到这次成功调用");
-    } else {
-      const byTrace = await stores.audit.findByTrace(last.traceId);
-      console.log(
-        `[7] PG 审计 → trace=${last.traceId} 事件数=${String(byTrace.length)} 能力=${last.capabilityId}`,
-      );
-      check(byTrace.length >= 1, "PG 模式：按 trace 查不到审计事件");
+    const readTrace = readPayload.trace_id;
+    check(typeof readTrace === "string", "只读调用没有返回 trace_id");
+    if (typeof readTrace === "string") {
+      const events = await stores.audit.findByTrace(readTrace);
+      console.log(`[7] PG 审计（只读）→ trace=${readTrace} 事件数=${String(events.length)}`);
+      check(events.length > 0, "PG 模式：按本次 trace 查不到只读调用的审计");
       check(
-        byTrace.some((event) => event.decision === "allow"),
-        "PG 模式：审计里没有 allow 记录",
+        events.every((event) => event.capabilityId === "erp.order.search"),
+        "PG 模式：本次 trace 下混入了别的能力",
+      );
+      check(
+        events.map((event) => event.phase).join(",") === "outcome",
+        "PG 模式：只读调用只该有一条 outcome 审计",
+      );
+    }
+
+    // 写操作：attempt + outcome 两条审计，外带一条 succeeded 的幂等记录
+    const writeArgs = {
+      customer_id: "C-1001",
+      note: "smoke 写入",
+      expected_version: 3,
+      idempotency_key: `smoke-${String(Date.now())}`,
+    };
+    const writePayload = payloadOf(
+      await withSession(server.url, attribution("U-1001", "portico-sales-south"), (client) =>
+        client.callTool({ name: "crm_customer_update_note", arguments: writeArgs }),
+      ),
+    );
+    const writeTrace = writePayload.trace_id;
+    check(writePayload.status === "succeeded", `写操作失败：${String(writePayload.error?.code)}`);
+    check(typeof writeTrace === "string", "写操作没有返回 trace_id");
+
+    if (typeof writeTrace === "string") {
+      const events = await stores.audit.findByTrace(writeTrace);
+      const phases = events.map((event) => event.phase);
+      console.log(
+        `[8] PG 审计（写入）→ trace=${writeTrace} 阶段=${JSON.stringify(phases)}`,
+      );
+      check(
+        phases.join(",") === "attempt,outcome",
+        `写操作应当有 attempt 与 outcome 两条审计，实际：${JSON.stringify(phases)}`,
+      );
+    }
+
+    const record = await stores.idempotency.get({
+      orgId: ORG_ID,
+      actorId: "U-1001",
+      capabilityId: "crm.customer.update_note",
+      idempotencyKey: writeArgs.idempotency_key,
+    });
+    console.log(`[9] 幂等记录 → state=${String(record?.state)}`);
+    check(record !== null, "PG 模式：查不到这次写入的幂等记录");
+    check(record?.state === "succeeded", `幂等记录状态应为 succeeded，实际 ${String(record?.state)}`);
+
+    // 同一个键再调一次：应当是重放——审计 reason=idempotent_replay，且不再执行
+    const replayPayload = payloadOf(
+      await withSession(server.url, attribution("U-1001", "portico-sales-south"), (client) =>
+        client.callTool({ name: "crm_customer_update_note", arguments: writeArgs }),
+      ),
+    );
+    const replayTrace = replayPayload.trace_id;
+    check(replayPayload.status === "succeeded", "重放没有返回成功");
+    check(
+      replayPayload.result?.new_version === writePayload.result?.new_version,
+      "重放没有返回首次的结果（new_version 不同，说明又执行了一次）",
+    );
+
+    if (typeof replayTrace === "string") {
+      const events = await stores.audit.findByTrace(replayTrace);
+      const reasons = events.map((event) => event.reason);
+      console.log(`[10] 重放审计 → trace=${replayTrace} reason=${JSON.stringify(reasons)}`);
+      check(
+        reasons.includes("idempotent_replay"),
+        `重放审计里没有 idempotent_replay，实际：${JSON.stringify(reasons)}`,
+      );
+      // 重放不执行适配器，所以这条 trace 下没有 attempt
+      check(
+        !events.some((event) => event.phase === "attempt"),
+        "重放不该产生 attempt 审计（说明适配器被再次调用了）",
       );
     }
   }

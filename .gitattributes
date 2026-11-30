@@ -6,6 +6,12 @@
 *.yml  text eol=lf
 *.yaml text eol=lf
 
+# 迁移文件的换行必须固定在 LF：checksum 虽然会先规范化，但让检出结果一致
+# 更省事，也避免"手改后 checksum 变了"这种误报。
+# 注意：这只影响**未来**的检出；已经算好的 checksum 不受影响——本地库里
+# 0001/0002 的记录本来就是按 LF 算的（工作区检出就是 LF）。
+*.sql  text eol=lf
+
 # 二进制文档
 *.docx binary
 *.doc  binary

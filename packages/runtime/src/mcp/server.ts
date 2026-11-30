@@ -304,6 +304,14 @@ interface ToolResponse {
   readonly status: "succeeded" | "failed";
   readonly result?: unknown;
   readonly error?: { readonly code: string; readonly message: string };
+  /**
+   * 本次调用的追踪号。
+   *
+   * 成功与失败都带：错误响应原来只在 details 里给，成功响应完全没有，导致
+   * 调用方（以及 smoke）没法把"这一次调用"和审计表里的行对起来，只能"取最近
+   * 一条"（§15 第 3 条 / S-9）。
+   */
+  readonly trace_id?: string;
 }
 
 /** 结构化日志的输出口。与 http.ts 的 Logger 同形，避免循环引用所以在这里重声明。 */
@@ -384,7 +392,11 @@ async function runTool(
     }
     const { params, idempotencyKey } = resolveInvocation(contract, args);
     const result = await app.call(actor, capabilityId, params, { idempotencyKey });
-    const payload: ToolResponse = { status: "succeeded", result: result.result };
+    const payload: ToolResponse = {
+      status: "succeeded",
+      result: result.result,
+      trace_id: result.traceId,
+    };
     return { content: toText(payload) };
   } catch (error) {
     if (error instanceof PorticoError) {

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 /**
  * 审计的接口与内存实现。
  *
@@ -110,12 +112,16 @@ export interface AuditSink {
   list(query?: AuditQuery): Promise<AuditEvent[]>;
 }
 
-function hexId(length: number): string {
-  // 审计事件 ID 只用于去重与追溯，不需要密码学强度；但也不能撞
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 2 + length)}`.slice(
-    0,
-    length,
-  );
+/**
+ * 审计事件 ID。
+ *
+ * 用完整的 `randomUUID()`，不用"时间戳 + 几个随机字符"：
+ * `event_id` 是 `audit_events` 的**主键**，旧写法在同一毫秒内只有约 45 万种
+ * 取值，并发写审计时碰撞会让 INSERT 失败，而审计 fail-closed 又会把正常请求
+ * 拒掉（§15 第 1 条 / S-8）。uuid v4 有 122 位随机，碰撞概率可忽略。
+ */
+export function newAuditEventId(): string {
+  return `evt_${randomUUID()}`;
 }
 
 /** 内存审计：单元测试与没有数据库的单机演示用。进程退出即丢失（P1）。 */
@@ -125,7 +131,7 @@ export class MemoryAuditSink implements AuditSink {
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise，内存实现本身没有可等待的
   async record(input: AuditRecordInput): Promise<AuditEvent> {
     const event = new AuditEvent({
-      eventId: `evt_${hexId(12)}`,
+      eventId: newAuditEventId(),
       occurredAt: (input.occurredAt ?? new Date()).toISOString(),
       orgId: input.orgId,
       actorId: input.actorId,
