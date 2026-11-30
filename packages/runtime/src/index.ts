@@ -19,5 +19,6 @@ export * from "./integrations/obot.ts";
 export * from "./mcp/server.ts";
 export * from "./mcp/http.ts";
 export * from "./mcp/main.ts";
+export * from "./mcp/forensics.ts";
 
 export const PACKAGE_ID = "@portico/runtime" as const;

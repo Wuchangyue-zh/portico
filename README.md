@@ -87,8 +87,8 @@
 | 产品规划 | ⚠️ V1.2 修订稿已提出，待评审 |
 | V1.1 工程文档 | ✅ 保留为历史基线；安全设计、契约规范、ADR-001/003/004/005、P01–P12 仍然有效 |
 | 能力契约规范 `specs/capability.schema.json` | ✅ 已落地，含 2 个示例能力、22 条负向校验（含出参结构完整性与 `code_mode` 约束） |
-| 鉴权链 PoC（**mock 实现**） | ✅ P01/P02/P04/P05/P06 在 mock 内通过；支持签名翻页游标；共 97 项测试，其中 26 项待本地 `pytest` 确认。作为 Python 参考实现冻结，将移植为 TypeScript 版 Runtime 原型 |
-| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。Python PoC 按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 做等价移植：第 0–5 步完成（契约、身份/策略/注册中心/网关、mock 适配器与翻页游标、MCP 服务与 Obot 归属头）；**已移植 97/97**，TS 共 335 项测试通过，`pnpm smoke:mcp` 用真实 MCP 客户端走通，GitHub Actions 在 Node 24/26 上全绿；第 6 步（验收、删除 poc/）待复核后进行 |
+| 鉴权链原型（**mock 实现**） | ✅ P01/P02/P04/P05/P06 在 mock 内通过；支持签名翻页游标。原 Python 参考实现（97 项测试）已冻结在附注 tag `poc-python-final` 上，工作区里的 `poc/` 已删除；同一批 97 项测试已逐一移植为 TypeScript 版并通过 |
+| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 完成第 0–6 步：契约、身份/策略/注册中心/网关、mock 适配器与翻页游标、MCP 服务与 Obot 归属头；**97 项测试逐一移植并通过**，`pnpm smoke:mcp` 用真实 MCP 客户端走通完整链路，GitHub Actions 在 Node 24/26 上全绿；`poc/` 已删除，参考实现保留在附注 tag `poc-python-final` |
 | Connect / Console / 身份透传接口 | ❌ 未开始 |
 | 自家系统验证 | ❌ 未开始（M0） |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |
@@ -111,7 +111,8 @@
 | [`docs/Portico-Code-Mode迁移评估-2026-11-26.md`](docs/Portico-Code-Mode迁移评估-2026-11-26.md) | MCP Code Mode 对 Portico 的影响：不迁出 MCP，采用客户端侧 Code Mode，作为可选对照实验 |
 | [`specs/capability.schema.json`](specs/capability.schema.json) | 能力契约 JSON Schema，所有自研资产的根 |
 | [`specs/examples/`](specs/examples/) | 两个示例能力：只读查数（含签名翻页）、低风险写入 |
-| [`poc/`](poc/README.md) | 鉴权链骨架（mock，Python 参考实现），97 项测试，`python -m pytest` 即可运行；移植到 TypeScript 并验收后删除 |
+| [`docs/deploy/`](docs/deploy/README.md) | 把 Portico 挂到 Obot 上的操作手册（TypeScript 版启动方式）、容器镜像与归属头取证方法 |
+| [`tools/golden/`](tools/golden/README.md) | 跨语言黄金向量的生成脚本与期望值：从附注 tag `poc-python-final` 重算翻页游标，证明 TS 与 Python 逐字节一致 |
 
 > 文档内部沿用的产品代号 **ECAOS** 与本项目的 **Portico** 指的是同一个项目。
 

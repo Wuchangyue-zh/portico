@@ -4,7 +4,7 @@
  * 错误码是能力契约的一部分：Agent 要根据错误码决定"重试 / 换参数 / 停下来问用户"，
  * 所以错误语义必须稳定，不能用 500 糊弄。
  *
- * 对应 poc/src/portico_poc/errors.py。约定：
+ * 对应 poc-python-final:poc/src/portico_poc/errors.py。约定：
  *   - 错误码与 httpStatus 必须与 Python 版逐字一致；
  *   - 只用可擦除语法（erasableSyntaxOnly），因此错误码用 `as const` 对象而不是 enum；
  *   - `to_dict` 改名为 **`toDict`**，不能叫 `toJSON`：`JSON.stringify` 会自动调用

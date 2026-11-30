@@ -2,7 +2,7 @@
   "name": "@portico/mock-legacy",
   "version": "0.0.0",
   "private": true,
-  "description": "mock ERP / CRM 适配器（对应 poc/src/portico_poc/adapters/mock_*.py）",
+  "description": "mock ERP / CRM 适配器（对应 poc-python-final:poc/src/portico_poc/adapters/mock_*.py）",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {

@@ -4,7 +4,7 @@
  * 与 ERP 相反，这里 CRM 自己按客户归属校验写入权（契约里 data_scope.enforced_by =
  * source_system），适配器只做转发与幂等。顺带把写入最难的三件事跑通：幂等、乐观锁、越权拒绝。
  *
- * 对应 poc/src/portico_poc/adapters/mock_crm.py。
+ * 对应 poc-python-final:poc/src/portico_poc/adapters/mock_crm.py。
  */
 import { Forbidden, IdempotencyConflict, ValidationError, VersionConflict } from "@portico/runtime";
 import type { ExecutionContext } from "@portico/runtime";

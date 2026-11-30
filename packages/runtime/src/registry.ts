@@ -9,7 +9,7 @@
  * （能力名、字段名、枚举值足以还原业务结构）。未授权的能力必须从目录里消失，
  * 而不是召唤时被拒。
  *
- * 对应 poc/src/portico_poc/registry.py。
+ * 对应 poc-python-final:poc/src/portico_poc/registry.py。
  */
 import type { CapabilityContract, CapabilitySummary } from "@portico/contract";
 import { compileInputValidator, validateContract } from "@portico/contract";

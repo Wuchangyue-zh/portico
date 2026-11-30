@@ -2,7 +2,8 @@
 //
 // 只对 TypeScript 源码开启类型感知的严格规则；仓库根目录的配置文件
 // （本文件、vitest.config.ts）没有对应的 tsconfig 项目，关掉类型感知。
-// poc/、docs/、specs/ 不归 TypeScript 侧管辖，整体忽略。
+// docs/、specs/、tools/ 不归 TypeScript 侧管辖，整体忽略。
+// （poc/ 已在迁移第 6 步删除；它当年的忽略项一并移除。）
 import js from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
@@ -13,9 +14,9 @@ export default tseslint.config(
       "**/dist/**",
       "**/coverage/**",
       "**/node_modules/**",
-      "poc/**",
       "docs/**",
       "specs/**",
+      "tools/**",
       "dist/**",
     ],
   },

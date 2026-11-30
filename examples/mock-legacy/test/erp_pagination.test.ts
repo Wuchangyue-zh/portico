@@ -8,7 +8,7 @@
  *     - 翻到一半换查询条件，把两次不同查询的结果拼在一起
  *     - 篡改或伪造游标
  *
- * 对应 poc/tests/test_erp_pagination.py（12 项，其中参数化 4 例）。
+ * 对应 poc-python-final:poc/tests/test_erp_pagination.py（12 项，其中参数化 4 例）。
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

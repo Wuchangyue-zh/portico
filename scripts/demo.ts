@@ -2,7 +2,7 @@
  * 可运行证据：把 P01 / P02 / P04 / P06 的结论打印成人类可读的形式。
  *
  * 测试证明"断言成立"，这个脚本证明"人能看懂它成立"。
- * 对应 poc/demo.py。
+ * 对应 poc-python-final:poc/demo.py。
  *
  * 用法：pnpm demo
  */

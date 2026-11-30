@@ -8,7 +8,7 @@
  *
  * 它**不回答**"这条订单该不该给他看"——那是第二层，由适配器或源系统执行。
  *
- * 对应 poc/src/portico_poc/policy.py。
+ * 对应 poc-python-final:poc/src/portico_poc/policy.py。
  */
 import type { CapabilityContract } from "@portico/contract";
 
