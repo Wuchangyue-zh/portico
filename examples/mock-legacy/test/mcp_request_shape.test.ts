@@ -174,17 +174,19 @@ describe("D-21 端到端：网关收到的就是客户端发出的", () => {
     expect(erp.received).toHaveLength(0);
   });
 
-  it("不校验 format：只含日期的 format 错误不会在 MCP 层被拦（D-01）", async () => {
+  it("不校验 format：非法日期也能穿过网关到达适配器（D-01）", async () => {
+    // 第 5 轮的旧版本传的是**合法**日期，属空转（评审 §2 d）。
+    // 这里传"不是日期"：D-01 规定迁移期不校验 format，所以它必须到达适配器。
     const { app, erp } = makeHarness();
     const actor = app.actorFromHeaders(headersFor("portico-sales-south"));
 
-    // 经网关会到达适配器；记录适配器收到的参数即可（mock 适配器的日期业务校验不在这条链上）
     await app.call(actor, "erp.order.search", {
-      start_date: "2026-11-01",
+      start_date: "不是日期",
       end_date: "2026-11-22",
     });
 
     expect(erp.received).toHaveLength(1);
+    expect(erp.received[0]).toEqual({ start_date: "不是日期", end_date: "2026-11-22" });
   });
 
   it("参数原样到达执行端：没有补默认值，也没有改写", async () => {
@@ -203,7 +205,9 @@ describe("D-21 端到端：网关收到的就是客户端发出的", () => {
     });
   });
 
-  it("tools/list 返回的 input_schema 与契约原文一致（只读能力）", () => {
+  it("tools/list 返回的 input_schema 与契约原文逐字段一致（只读能力）", () => {
+    // 内存 deep-equal 近乎自比；真正的线路验证在 mcp_http 的 D-21 用例里
+    // （经 SDK 客户端拿回 schema 再比对）。这条留作快速回归。
     const { app } = makeHarness();
     const contract = app.registry.latest("erp.order.search");
     if (contract === null) {

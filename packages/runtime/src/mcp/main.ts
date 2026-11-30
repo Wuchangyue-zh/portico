@@ -7,6 +7,7 @@
 import type { Server } from "node:http";
 
 import { PorticoError } from "../errors.ts";
+import type { Logger } from "./http.ts";
 import { createMcpHttpServer, listen } from "./http.ts";
 import type { McpServerConfig, PorticoMcpApp } from "./server.ts";
 import { readConfigFromEnv } from "./server.ts";
@@ -28,8 +29,13 @@ export async function startMcpServer(options: {
   readonly app: PorticoMcpApp;
   readonly config: McpServerConfig;
   readonly port?: number;
+  /** 结构化日志（一行一个 JSON）。缺省不输出。 */
+  readonly logger?: Logger;
 }): Promise<RunningMcpServer> {
-  const server = createMcpHttpServer({ app: options.app });
+  const server = createMcpHttpServer({
+    app: options.app,
+    ...(options.logger === undefined ? {} : { logger: options.logger }),
+  });
   const { host, port } = await listen(server, options.config.host, options.port ?? options.config.port);
 
   return {
@@ -94,10 +100,16 @@ export async function main(options: MainOptions): Promise<number> {
     return 1;
   }
 
-  const running = await startMcpServer({ app, config, ...(options.port === undefined ? {} : { port: options.port }) });
+  const running = await startMcpServer({
+    app,
+    config,
+    logger: log,
+    ...(options.port === undefined ? {} : { port: options.port }),
+  });
   log(`portico MCP 服务已启动：${running.url}（org=${app.orgId}）`);
 
-  // 收到信号后优雅关闭：Windows 上 SIGTERM 不可用，只挂 SIGINT
+  // 收到信号后优雅关闭。Linux 上两个信号都可用；Windows 上只有 SIGINT 会送到，
+  // SIGTERM 挂上去也无害（Node 在 Windows 上不会收到它）。
   const shutdown = (): void => {
     void running.close().then(
       () => {

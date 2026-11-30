@@ -103,7 +103,9 @@ function compareCodePoints(left: string, right: string): number {
     }
   }
   return a.length - b.length;
-}function unbase64url(text: string): string {
+}
+
+function unbase64url(text: string): string {
   return Buffer.from(text, "base64url").toString("utf8");
 }
 

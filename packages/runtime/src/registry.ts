@@ -16,6 +16,7 @@ import { compileInputValidator, validateContract } from "@portico/contract";
 import type { ValidateFunction } from "ajv";
 
 import { InvalidContract } from "./errors.ts";
+import { IDEMPOTENCY_KEY_PARAM } from "./idempotency.ts";
 import type { Actor } from "./identity.ts";
 
 export class RegistryEntry {
@@ -58,6 +59,20 @@ export class CapabilityRegistry {
       throw new InvalidContract(
         `能力 ${contract.capabilityId}@${contract.version} 的 input_schema 无法编译为校验器`,
         { cause },
+      );
+    }
+
+    // D-34：idempotency_key 是传输层参数，不属于业务契约。契约里声明它会被静默覆盖
+    // 并剥离，让调用方以为传了个业务字段——发布期直接拒绝，别等到运行期猜。
+    const declaredProperties = contract.inputSchema["properties"];
+    if (
+      declaredProperties !== null &&
+      typeof declaredProperties === "object" &&
+      Object.hasOwn(declaredProperties, IDEMPOTENCY_KEY_PARAM)
+    ) {
+      throw new InvalidContract(
+        `能力 ${contract.capabilityId}@${contract.version} 的 input_schema 声明了 ` +
+          `${IDEMPOTENCY_KEY_PARAM}；该字段由传输层提供，契约不得声明`,
       );
     }
 

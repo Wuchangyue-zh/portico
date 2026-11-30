@@ -251,6 +251,12 @@ export class IdentityProvider {
 
   /** 验签 → 查有效期 → 从目录重新解析权限。任何一步不过都拒绝。 */
   authenticate(token: string): Actor {
+    // ⑩：类型标注在运行期不存在。传 null/数字/对象时若不先判断，
+    // 会在 token.split 处抛 TypeError（500），而不是 401。
+    if (typeof token !== "string") {
+      throw new Unauthorized("令牌格式非法");
+    }
+
     const parts = token.split(".");
     if (token === "" || parts.length !== 3) {
       throw new Unauthorized("令牌格式非法");
@@ -295,7 +301,14 @@ export class IdentityProvider {
       throw new Unauthorized("令牌已过期");
     }
 
+    // ⑩：sub 必须是字符串。String(["U-1001"]) === "U-1001"，会把数组载荷
+    // 悄悄变成一个合法主体；类型不对一律拒。
+    const sub = claims["sub"];
+    if (typeof sub !== "string" || sub === "") {
+      throw new Unauthorized("令牌缺少主体标识");
+    }
+
     // 关键：权限与数据范围在此时才取，令牌里没有
-    return this.#directory.resolve(String(claims["sub"]));
+    return this.#directory.resolve(sub);
   }
 }

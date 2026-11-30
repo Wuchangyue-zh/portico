@@ -20,7 +20,6 @@
     "@portico/runtime": "workspace:*"
   },
   "devDependencies": {
-    "@portico/test-fixtures": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2"
   }
 }

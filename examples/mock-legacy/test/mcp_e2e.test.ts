@@ -187,33 +187,59 @@ describe("test_mcp_e2e.py", () => {
     // 没配密钥就启动 = 任何人都能伪造身份，必须拒绝启动而不是默认放行。
     // D-04：Python 用 monkeypatch.delenv，这里用 vi.stubEnv。
     vi.stubEnv("PORTICO_GATEWAY_SECRET", "");
-    const exitCode = await main({ buildApp: () => makeApp() });
-    vi.unstubAllEnvs();
-
-    expect(exitCode).toBe(1);
+    try {
+      expect(await main({ buildApp: () => makeApp() })).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("缺密钥时进程真的以退出码 1 结束（不只返回 1）", async () => {
     // main() 返回 1 只是函数契约；这里跑真实进程，确认 process.exitCode 被设上。
+    //
+    // 必须带超时与 kill：一旦回归导致服务真的启动起来，子进程会一直监听端口，
+    // 测试挂到 vitest 超时，还会留下孤儿进程（评审第 5 轮 §6）。
     const scriptPath = join(REPO_ROOT, "scripts", "mcp-server.ts");
     const env = { ...process.env };
     delete env["PORTICO_GATEWAY_SECRET"];
+    // 万一真的启动了，绑 0 端口，不占用开发机上的 8099
+    env["PORTICO_PORT"] = "0";
 
     const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
       const child = spawn(process.execPath, [scriptPath], { env, stdio: ["ignore", "pipe", "pipe"] });
       let stderr = "";
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        child.kill("SIGKILL");
+        reject(new Error("子进程 10 秒内没有退出——缺密钥时本应立即以退出码 1 结束"));
+      }, 10_000);
+
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
       });
-      child.once("error", reject);
+      child.once("error", (error) => {
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      });
       child.once("exit", (code) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
         resolve({ code, stderr });
       });
     });
 
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("PORTICO_GATEWAY_SECRET");
-  });
+  }, 15_000);
 
   it("test_mcp_tools_are_registered", async () => {
     // D-03：原用例读 FastMCP 的内部 tool manager。这里走 SDK 客户端的 tools/list。

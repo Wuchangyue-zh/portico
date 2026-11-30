@@ -9,6 +9,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./test-support": {
+      "types": "./src/testing/fixtures.ts",
+      "default": "./src/testing/fixtures.ts"
     }
   },
   "scripts": {
@@ -20,8 +24,5 @@
     "@portico/contract": "workspace:*",
     "ajv": "^8.20.0",
     "zod": "^4.6.7"
-  },
-  "devDependencies": {
-    "@portico/test-fixtures": "workspace:*"
   }
 }

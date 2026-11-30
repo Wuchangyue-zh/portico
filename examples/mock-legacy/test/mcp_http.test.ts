@@ -17,6 +17,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import {
   MAX_BODY_BYTES,
+  PorticoMcpApp,
   findDuplicateHeaders,
   parseJsonStrict,
   startMcpServer,
@@ -29,11 +30,21 @@ const SECRET = "http-test-secret-1234567";
 
 const running: RunningMcpServer[] = [];
 
-async function serve(): Promise<RunningMcpServer> {
+/** 收集日志行，用来断言"日志里没有密钥和头值"。 */
+type LogSink = string[];
+
+async function serve(logs?: LogSink): Promise<RunningMcpServer> {
   const app = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
   const server = await startMcpServer({
     app,
     config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+    ...(logs === undefined
+      ? {}
+      : {
+          logger: (line: string): void => {
+            logs.push(line);
+          },
+        }),
   });
   running.push(server);
   return server;
@@ -193,6 +204,390 @@ describe("HTTP 层的拒绝", () => {
 
     expect(response.status).toBe(404);
   });
+
+  // ---- B5-1：畸形请求目标与兜底 ----
+
+  it("B5-1 畸形请求目标（GET //[）返回 400，且进程不死", async () => {
+    // 复现：new URL("//[", "http://localhost") 抛 ERR_INVALID_URL。原实现在 async
+    // handler 里抛，被 void 丢掉 → unhandledRejection → Node 默认退出整个进程。
+    // 一条未认证的请求就能让服务下线。
+    const server = await serve();
+    const response = await sendRawRequest(
+      server,
+      [
+        `x-portico-gateway-secret: ${SECRET}`,
+        "x-obot-user-id: U-1001",
+        "x-obot-idp-groups: portico-sales-south",
+      ],
+      undefined,
+      "GET //[ HTTP/1.1",
+    );
+
+    expect(response).toContain("400");
+  });
+
+  it("B5-1 畸形请求之后服务仍能正常响应 initialize", async () => {
+    const server = await serve();
+    await sendRawRequest(
+      server,
+      [`x-portico-gateway-secret: ${SECRET}`],
+      undefined,
+      "GET //[ HTTP/1.1",
+    );
+
+    // 服务没死：真实客户端还能完成握手
+    const client = new Client({ name: "after-b51", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+    try {
+      const tools = await client.listTools();
+      expect(tools.tools.map((tool) => tool.name)).toContain("erp_order_search");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("D-33 所有 /mcp 请求都要先过网关密钥", () => {
+  // 之前 initialize、tools/list 与 GET SSE 都不校验密钥：未认证方可以拿到全部工具的
+  // schema（含字段说明），也能开长连接占资源。Python/FastMCP 同样如此，属等价缺口，
+  // 但按"更严"的方向修掉。
+
+  it("没有密钥时 initialize 被拒（401）", async () => {
+    const server = await serve();
+    const response = await post(server.url, JSON.stringify(INITIALIZE), {
+      "x-obot-user-id": "U-1001",
+      "x-obot-idp-groups": "portico-sales-south",
+    });
+
+    expect(response.status).toBe(401);
+  });
+
+  it("没有密钥时 tools/list 与 GET（SSE）也拿不到任何东西", async () => {
+    const server = await serve();
+    const listBody = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+
+    expect((await post(server.url, listBody, {})).status).toBe(401);
+    expect((await fetch(server.url, { method: "GET" })).status).toBe(401);
+    expect((await fetch(server.url, { method: "DELETE" })).status).toBe(401);
+  });
+
+  it("密钥错误时同样 401，且不泄露任何工具信息", async () => {
+    const server = await serve();
+    const response = await post(server.url, JSON.stringify(INITIALIZE), {
+      "x-portico-gateway-secret": "wrong-secret-value-1234",
+      "x-obot-user-id": "U-1001",
+    });
+
+    expect(response.status).toBe(401);
+    const text = await response.text();
+    expect(text).not.toContain("erp_order_search");
+  });
+
+  it("带正确密钥时 initialize 正常", async () => {
+    const server = await serve();
+    const response = await post(server.url, JSON.stringify(INITIALIZE), attribution());
+
+    expect(response.status).toBe(200);
+  });
+
+  it("密钥校验发生在重复头检测之前，重复头不会泄露给未认证方", async () => {
+    // 没有密钥 + 重复头：先答 401，不告诉对方"头重复了"这种细节
+    const server = await serve();
+    const response = await sendRawRequest(server, [
+      "X-Obot-User-Id: U-1001",
+      "x-obot-user-id: U-1002",
+    ]);
+
+    expect(response).toContain("401");
+    expect(response).not.toContain("重复的请求头");
+  });
+});
+
+describe("⑪ 结构化日志", () => {
+  it("拒绝请求会写一行 JSON，字段为 event/reason/trace/path", async () => {
+    const logs: LogSink = [];
+    const server = await serve(logs);
+
+    await post(server.url, JSON.stringify(INITIALIZE), {});
+
+    const line = logs.at(-1);
+    expect(line).toBeDefined();
+    const parsed = JSON.parse(line ?? "{}") as Record<string, unknown>;
+    expect(Object.keys(parsed).sort()).toEqual(["event", "path", "reason", "trace"]);
+    expect(parsed["path"]).toBe("/mcp");
+    expect(typeof parsed["reason"]).toBe("string");
+    expect(typeof parsed["event"]).toBe("string");
+  });
+
+  it("日志里不含密钥、头值与请求体", async () => {
+    const logs: LogSink = [];
+    const server = await serve(logs);
+
+    // 一条会被拒的请求：把密钥配错，并带上可辨识的头值与请求体片段
+    await post(server.url, JSON.stringify(INITIALIZE), {
+      "x-portico-gateway-secret": "do-not-log-this-secret",
+      "x-obot-user-id": "U-9001-SHOULD-NOT-APPEAR",
+      "x-obot-idp-groups": "group-should-not-appear",
+    });
+    // 再发一条正常请求，确认成功路径的日志同样干净
+    await post(server.url, JSON.stringify(INITIALIZE), attribution("U-1001", "portico-sales-south"));
+
+    const all = logs.join("\n");
+    expect(all).not.toContain(SECRET);
+    expect(all).not.toContain("do-not-log-this-secret");
+    expect(all).not.toContain("U-9001-SHOULD-NOT-APPEAR");
+    expect(all).not.toContain("group-should-not-appear");
+    expect(all).not.toContain("initialize");
+    // 每行都是合法 JSON
+    for (const line of logs) {
+      expect(() => {
+        JSON.parse(line) as unknown;
+      }).not.toThrow();
+    }
+  });
+});
+
+/** 装一个记录"网关收到的参数"的间谍服务：用来证明参数没有被中途改写。 */
+function makeSpyServer(seen: Record<string, unknown>[]): {
+  start: () => Promise<RunningMcpServer>;
+} {
+  return {
+    start: async (): Promise<RunningMcpServer> => {
+      const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+      const app = new PorticoMcpApp({
+        gateway: {
+          discover: (actor): ReturnType<typeof demo.gateway.discover> =>
+            demo.gateway.discover(actor),
+          invoke: (actor, capabilityId, params, options) => {
+            seen.push({ ...params });
+            return demo.gateway.invoke(actor, capabilityId, params, options);
+          },
+        },
+        registry: demo.registry,
+        bridge: demo.bridge,
+        gatewaySecret: SECRET,
+      });
+      const server = await startMcpServer({
+        app,
+        config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+      });
+      running.push(server);
+      return server;
+    },
+  };
+}
+
+describe("D-21 经真实 MCP 客户端 + HTTP：参数原样到达网关", () => {
+  it("page_size 写成字符串时不转换，交给 Ajv 拒绝", async () => {
+    const server = await serve();
+    const client = new Client({ name: "d21-http", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22", page_size: "30" },
+      });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        error: { code: string; message: string };
+      };
+
+      expect(payload.status).toBe("failed");
+      expect(payload.error.code).toBe("VALIDATION_ERROR");
+      // 报错指到 page_size，说明字符串没有被悄悄转成整数
+      expect(payload.error.message).toContain("page_size");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("多余的键经 HTTP 到达网关时仍在（没有被剥掉）", async () => {
+    // 只看 Ajv 的报错不够：它在 message 里不点名是哪个键。这里用间谍网关记录
+    // 真正到达 invoke 的参数，既证明"没被剥键"，也证明"确实被 additionalProperties 拒绝"。
+    const seen: Record<string, unknown>[] = [];
+    const spy = makeSpyServer(seen);
+    const server = await spy.start();
+
+    const client = new Client({ name: "d21-http", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22", extra: 1 },
+      });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        error: { code: string; message: string };
+      };
+
+      expect(payload.status).toBe("failed");
+      expect(payload.error.code).toBe("VALIDATION_ERROR");
+      expect(payload.error.message).toContain("additional properties");
+    } finally {
+      await client.close();
+    }
+
+    // 关键断言：extra 活着到了网关，没有被 MCP 层或 HTTP 层剥掉
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({ start_date: "2026-11-01", end_date: "2026-11-22", extra: 1 });
+  });
+
+  it("非法日期经 HTTP 不被 format 拦下，真的到达适配器", async () => {
+    // D-01：迁移期不校验 format。若这一层做了 format 校验，请求会在 schema 阶段被拒。
+    const server = await serve();
+    const client = new Client({ name: "d21-http", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "不是日期", end_date: "2026-11-22" },
+      });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        error?: { code: string; message: string };
+      };
+
+      // 到了 mock ERP 适配器：它的业务校验会拒绝非法日期（VALIDATION_ERROR 来自适配器，
+      // 不是来自 format）。关键是"没有被 format 挡住"。
+      expect(payload.status).toBe("failed");
+      expect(payload.error?.code).toBe("VALIDATION_ERROR");
+      expect(payload.error?.message).toContain("日期格式");
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("D-21 __proto__ 与参数原型", () => {
+  it("\\u005f_proto__ 转义后仍是 __proto__，被 HTTP 层拒绝", async () => {
+    // JSON 里 "__proto__" 解码后就是 "__proto__"；reviver 按解码后的键名比较，绕不过去。
+    const server = await serve();
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "erp_order_search", arguments: { a: 1 } },
+    }).replace('"arguments":{"a":1}', '"arguments":{"\\u005f_proto__":{"x":1},"a":1}');
+
+    // 先确认这份文本解析出来确实是 __proto__ 键（否则这条用例没测到点子上）
+    const raw = JSON.parse(body) as { params: { arguments: Record<string, unknown> } };
+    expect(Object.hasOwn(raw.params.arguments, "__proto__")).toBe(true);
+
+    const response = await post(server.url, body, attribution());
+
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("__proto__");
+  });
+
+  it("交给网关的参数是 null 原型对象", async () => {
+    // 下游无论怎么沿原型链查（params.constructor、params.toString），
+    // 都拿不到 Object.prototype 上的东西。
+    const prototypes: unknown[] = [];
+    const seenParams: Record<string, unknown>[] = [];
+    const app = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const spyApp = new PorticoMcpApp({
+      gateway: {
+        discover: (actor) => app.gateway.discover(actor),
+        invoke: (actor, capabilityId, params, options) => {
+          prototypes.push(Object.getPrototypeOf(params));
+          seenParams.push({ ...params });
+          return app.gateway.invoke(actor, capabilityId, params, options);
+        },
+      },
+      registry: app.registry,
+      bridge: app.bridge,
+      gatewaySecret: SECRET,
+    });
+
+    const server = await startMcpServer({
+      app: spyApp,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+    });
+    running.push(server);
+
+    const client = new Client({ name: "d21-proto", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+    try {
+      await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+      });
+    } finally {
+      await client.close();
+    }
+
+    expect(prototypes).toHaveLength(1);
+    expect(prototypes[0]).toBeNull();
+    expect(seenParams[0]).toEqual({ start_date: "2026-11-01", end_date: "2026-11-22" });
+  });
+});
+
+describe("D-24 list_capabilities 不接受任何参数", () => {
+  it("带多余参数时被拒，而不是静默忽略", async () => {
+    const server = await serve();
+    const client = new Client({ name: "d24", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({
+        name: "list_capabilities",
+        arguments: { unexpected: 1 },
+      });
+      const payload = JSON.parse(textOf(call)) as {
+        status: string;
+        error: { code: string; message: string };
+      };
+
+      expect(payload.status).toBe("failed");
+      expect(payload.error.code).toBe("VALIDATION_ERROR");
+      expect(payload.error.message).toContain("unexpected");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("不带参数时正常返回能力列表", async () => {
+    const server = await serve();
+    const client = new Client({ name: "d24", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    try {
+      const call = await client.callTool({ name: "list_capabilities", arguments: {} });
+      const payload = JSON.parse(textOf(call)) as {
+        capabilities: { capability_id: string }[];
+      };
+
+      expect(payload.capabilities.map((entry) => entry.capability_id)).toContain(
+        "erp.order.search",
+      );
+    } finally {
+      await client.close();
+    }
+  });
 });
 
 describe("真实 MCP 客户端经 HTTP 往返", () => {
@@ -253,30 +648,16 @@ describe("真实 MCP 客户端经 HTTP 往返", () => {
     }
   });
 
-  it("缺少网关密钥时工具调用被拒（UNAUTHORIZED）", async () => {
+  it("缺少网关密钥时连握手都过不去（401，不再是工具层 UNAUTHORIZED）", async () => {
+    // D-33 之后，密钥检查在 HTTP 层：未认证请求连 initialize 都拿不到，
+    // 因此不会走到工具调用。原来那条"工具返回 UNAUTHORIZED"的断言已不成立。
     const server = await serve();
-    const client = new Client({ name: "http-e2e", version: "0.0.0" });
-    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
-      requestInit: {
-        headers: { "x-obot-user-id": "U-1001", "x-obot-idp-groups": "portico-sales-south" },
-      },
+    const response = await post(server.url, JSON.stringify(INITIALIZE), {
+      "x-obot-user-id": "U-1001",
+      "x-obot-idp-groups": "portico-sales-south",
     });
-    await client.connect(transport);
 
-    try {
-      const call = await client.callTool({
-        name: "erp_order_search",
-        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
-      });
-      const payload = JSON.parse(textOf(call)) as {
-        status: string;
-        error: { code: string };
-      };
-      expect(payload.status).toBe("failed");
-      expect(payload.error.code).toBe("UNAUTHORIZED");
-    } finally {
-      await client.close();
-    }
+    expect(response.status).toBe(401);
   });
 });
 
@@ -292,11 +673,14 @@ function textOf(result: unknown): string {
 /**
  * 用原始 socket 发一个 HTTP/1.1 请求，这样才发得出**重复的同名头**——
  * fetch/Headers 会把它们合并，而那正是这里要复现的形变。
+ *
+ * 也用来发畸形请求目标：WHATWG URL 解析失败的那条路径只有 raw socket 走得到。
  */
 async function sendRawRequest(
   server: RunningMcpServer,
   headerLines: readonly string[],
   body = JSON.stringify(INITIALIZE),
+  requestLine = "POST /mcp HTTP/1.1",
 ): Promise<string> {
   const socket = connect(server.port, "127.0.0.1");
   await new Promise<void>((resolve, reject) => {
@@ -307,7 +691,7 @@ async function sendRawRequest(
   });
 
   const request = [
-    "POST /mcp HTTP/1.1",
+    requestLine,
     `Host: 127.0.0.1:${String(server.port)}`,
     "Content-Type: application/json",
     "Accept: application/json, text/event-stream",

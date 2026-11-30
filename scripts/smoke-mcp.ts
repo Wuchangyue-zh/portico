@@ -142,20 +142,22 @@ try {
   });
 
   // ---- 5. 没有网关密钥的伪造身份被拒 ----
-  await withSession(
-    server.url,
-    { "x-obot-user-id": "U-1001", "x-obot-idp-groups": "portico-sales-north" },
-    async (client) => {
-      const payload = payloadOf(
-        await client.callTool({
-          name: "erp_order_search",
-          arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
-        }),
-      );
-      console.log(`[6] 伪造身份（无网关密钥）→ ${String(payload.error?.code)}`);
-      check(payload.error?.code === "UNAUTHORIZED", `伪造身份未被拒绝，返回 ${String(payload.error?.code)}`);
-    },
-  );
+  // D-33 之后密钥检查在 HTTP 层：握手阶段就 401，所以这里期望"连接被拒"，
+  // 而不是拿到一个工具级 UNAUTHORIZED 结果。
+  try {
+    await withSession(
+      server.url,
+      { "x-obot-user-id": "U-1001", "x-obot-idp-groups": "portico-sales-north" },
+      async (client) => {
+        await client.listTools();
+        check(false, "没有网关密钥却连上了，D-33 的 HTTP 层密钥校验失效");
+      },
+    );
+  } catch (error) {
+    const status = (error as { code?: unknown }).code;
+    console.log(`[6] 伪造身份（无网关密钥）→ HTTP ${String(status)} 拒绝`);
+    check(status === 401, `伪造身份未被 401 拒绝，实际：${String(status)}`);
+  }
 } finally {
   await server.close();
 }

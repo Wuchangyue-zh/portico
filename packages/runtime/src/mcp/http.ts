@@ -1,21 +1,25 @@
 /**
  * MCP 服务的 HTTP 层。
  *
- * 有两件事只能在**这一层**做，SDK 的 request handler 里做不到：
+ * 有四件事只能在**这一层**做，SDK 的 request handler 里做不到：
  *
- * 1. **重复头检测。** Node 的 `IncomingMessage.headers` 会把同名的重复头用 `", "`
+ * 1. **请求目标解析的兜底。** `new URL("//[", "http://localhost")` 会抛
+ *    `ERR_INVALID_URL`，而 llhttp 允许 `[` 出现在请求目标里。原来这行在 async handler
+ *    的最外层、返回值被 `void` 丢掉，于是一条未认证的畸形请求就能让进程退出（B5-1）。
+ *
+ * 2. **网关密钥。** 所有 `/mcp` 请求（POST/GET/DELETE）先验密钥再进协议层（D-33）。
+ *    否则未认证方可以拿到全部工具的 schema，也能开长连接占资源。
+ *
+ * 3. **重复头检测。** Node 的 `IncomingMessage.headers` 会把同名的重复头用 `", "`
  *    拼成一个字符串，而 SDK 传给 handler 的是 `Object.fromEntries(req.headers)`——
- *    合并已经发生。攻击者只要发两个 `X-Obot-User-Id`，就能让"网关合并后的值"
- *    与实际值不同。要发现重复，只能回到 `req.rawHeaders`。
+ *    合并已经发生。要发现重复，只能回到 `req.rawHeaders`。
  *
- * 2. **`__proto__` 键检测。** SDK 的协议层用
- *    `CallToolRequestSchema.parse()` 解析请求，其中 `arguments` 是
- *    `z.record(z.string(), z.unknown())`；zod 用普通对象装配结果，
- *    `obj["__proto__"] = value` 会走 setter，这个键**在到达 handler 之前就被静默丢掉**。
- *    静默丢键等于悄悄改写了调用方的请求，所以在这里直接拒绝。
+ * 4. **`__proto__` 键检测。** SDK 的协议层用 zod 的 `z.record` 装配 `arguments`，
+ *    普通对象上 `obj["__proto__"] = v` 不会形成自有键：键要么丢失、要么替换原型。
+ *    两种结果都是悄悄改写调用方的请求，所以在这里直接拒绝。
  *
  * 对应 poc/src/portico_poc/mcp_adapter/server.py 的 FastMCP 传输层；Python 那边
- * 由 Starlette 解析请求，没有这两个问题（但它也没有等价的处理，属 R-21 的同类风险）。
+ * 由 Starlette 解析请求，没有前两个问题（但也没有等价的处理，属 R-21 的同类风险）。
  */
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
@@ -23,7 +27,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import type { PorticoMcpApp } from "./server.ts";
-import { WATCHED_HEADERS } from "../integrations/obot.ts";
+import { HDR_GATEWAY_SECRET, secretMatches, WATCHED_HEADERS } from "../integrations/obot.ts";
 import { buildMcpServer } from "./server.ts";
 
 /** 请求体上限：MCP 的 JSON-RPC 消息都很小，超过这个数一定是异常。 */
@@ -49,6 +53,22 @@ export function findDuplicateHeaders(rawHeaders: readonly string[]): string[] {
     .filter(([, count]) => count > 1)
     .map(([name]) => name)
     .sort();
+}
+
+/**
+ * 从 rawHeaders 里取一个头（大小写不敏感，只取第一个，不支持数组值）。
+ *
+ * 走 rawHeaders 而不是 `req.headers`：后者已经被 Node 合并过，重复头无从判断。
+ * 这里只用于密钥校验；归属头仍由 SDK 从 `requestInfo.headers` 交给上层。
+ */
+function firstRawHeader(rawHeaders: readonly string[], name: string): string {
+  const lower = name.toLowerCase();
+  for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    if ((rawHeaders[index] ?? "").toLowerCase() === lower) {
+      return rawHeaders[index + 1] ?? "";
+    }
+  }
+  return "";
 }
 
 /** 解析 JSON，并在任意层级出现自有 `__proto__` 键时抛错。 */
@@ -92,12 +112,40 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export interface McpHttpServerOptions {
-  readonly app: PorticoMcpApp;
-  readonly logger?: (message: string) => void;
+export type Logger = (line: string) => void;
+
+/**
+ * 结构化日志的一行。
+ *
+ * 只有四个字段，且**绝不含头值、密钥或请求体**：这些东西一旦进日志，
+ * 就会顺着日志采集系统扩散到比密钥本身更广的可见范围。
+ */
+export interface McpLogEvent {
+  readonly event: string;
+  readonly reason: string;
+  readonly trace: string;
+  readonly path: string;
 }
 
-/** 默认不打印任何东西：日志由调用方决定往哪写。 */
+let traceCounter = 0;
+
+/** 生成一个短追踪号。不用 UUID：日志里只为把同一请求的多行串起来。 */
+function nextTrace(): string {
+  traceCounter = (traceCounter + 1) % 1_000_000;
+  return `mcp_${Date.now().toString(36)}_${traceCounter.toString(36)}`;
+}
+
+/** 把事件写成一行 JSON。logger 缺省时什么也不做。 */
+export function logMcpEvent(log: Logger, event: McpLogEvent): void {
+  log(JSON.stringify(event));
+}
+
+export interface McpHttpServerOptions {
+  readonly app: PorticoMcpApp;
+  readonly logger?: Logger;
+}
+
+/** 默认不打日志：日志往哪写由调用方决定。 */
 function silentLogger(): void {
   // 有意为空
 }
@@ -111,25 +159,89 @@ export function createMcpHttpServer(options: McpHttpServerOptions): Server {
   const log = options.logger ?? silentLogger;
 
   return createServer((req, res) => {
-    void handleRequest(app, req, res, log);
+    // B5-1：必须接 catch。handleRequest 是 async，任何漏网的抛错都会变成
+    // unhandledRejection，Node 默认策略是直接终止进程——一条请求即可打掉服务。
+    handleRequest(app, req, res, log).catch((error: unknown) => {
+      const trace = nextTrace();
+      logMcpEvent(log, {
+        event: "mcp.请求失败",
+        reason: error instanceof Error ? error.name : "unknown",
+        trace,
+        path: safePath(req.url),
+      });
+      if (!res.headersSent) {
+        sendJsonRpcError(res, 500, -32_603, "内部错误");
+      } else {
+        // 头已发出：只能结束连接，交给客户端处理截断
+        res.end();
+      }
+    });
   });
+}
+
+/** 取路径用于日志：解析失败时也不要再抛。 */
+function safePath(url: string | undefined): string {
+  if (url === undefined) {
+    return "/";
+  }
+  const questionMark = url.indexOf("?");
+  return questionMark === -1 ? url.slice(0, 64) : url.slice(0, questionMark).slice(0, 64);
 }
 
 async function handleRequest(
   app: PorticoMcpApp,
   req: IncomingMessage,
   res: ServerResponse,
-  log: (message: string) => void,
+  log: Logger,
 ): Promise<void> {
-  const url = new URL(req.url ?? "/", "http://localhost");
+  const trace = nextTrace();
+
+  // B5-1：畸形请求目标（例如 `//[`）会让 new URL 抛 ERR_INVALID_URL。
+  // 解析失败就是坏请求，回 400——不能让它冒泡成未处理拒绝。
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", "http://localhost");
+  } catch {
+    logMcpEvent(log, { event: "mcp.拒绝", reason: "invalid_request_target", trace, path: "/" });
+    sendJsonRpcError(res, 400, -32_600, "请求目标无法解析");
+    return;
+  }
+
   if (url.pathname !== MCP_PATH) {
+    logMcpEvent(log, {
+      event: "mcp.拒绝",
+      reason: "not_found",
+      trace,
+      path: url.pathname.slice(0, 64),
+    });
     sendJsonRpcError(res, 404, -32_001, "Not Found");
+    return;
+  }
+
+  // D-33：所有 /mcp 请求（POST/GET/DELETE）都先过网关密钥。
+  // 在重复头检测之前做：未认证方不该知道"你的头重复了"这种细节。
+  const presented = firstRawHeader(req.rawHeaders, HDR_GATEWAY_SECRET);
+  if (presented === "" || !secretMatches(presented, app.gatewaySecret)) {
+    logMcpEvent(log, {
+      event: "mcp.拒绝",
+      reason: presented === "" ? "missing_gateway_secret" : "bad_gateway_secret",
+      trace,
+      path: url.pathname,
+    });
+    sendJsonRpcError(res, 401, -32_601, "未认证：缺少或错误的网关证明头");
     return;
   }
 
   const duplicates = findDuplicateHeaders(req.rawHeaders);
   if (duplicates.length > 0) {
-    // 重复的归属头无法判断哪个是真的，一律拒，不做"取第一个"的猜测
+    // 重复的归属头无法判断哪个是真的，一律拒，不做"取第一个"的猜测。
+    // 只报头名，不报头值。
+    logMcpEvent(log, {
+      event: "mcp.拒绝",
+      reason: `duplicate_header:${duplicates.join(",")}`,
+      trace,
+      path: url.pathname,
+    });
     sendJsonRpcError(res, 400, -32_600, `重复的请求头：${duplicates.join(", ")}`);
     return;
   }
@@ -140,26 +252,58 @@ async function handleRequest(
       const text = await readBody(req);
       body = parseJsonStrict(text);
     } catch (error) {
+      // 只记错误类别，不记请求体内容：请求体里可能有业务数据
+      logMcpEvent(log, {
+        event: "mcp.拒绝",
+        reason: error instanceof SyntaxError ? "bad_body" : "body_read_failed",
+        trace,
+        path: url.pathname,
+      });
       sendJsonRpcError(res, 400, -32_700, error instanceof Error ? error.message : "请求体无法解析");
       return;
     }
   }
 
   const server = buildMcpServer(app);
-  // 无状态：不生成会话 ID。exactOptionalPropertyTypes 下不能显式传 undefined，
-  // 直接给一个"每次都返回 undefined"的生成器会违反类型，所以用一个空对象构造。
+  // 无状态：不生成会话 ID。exactOptionalPropertyTypes 下不能显式传 undefined。
   const transport = new StreamableHTTPServerTransport({});
 
   res.on("close", () => {
-    void transport.close();
-    void server.close();
+    // 关闭失败连日志一起忽略：连接已经走了，再抛只会变成未处理拒绝
+    transport.close().catch((error: unknown) => {
+      logMcpEvent(log, {
+        event: "mcp.关闭失败",
+        reason: error instanceof Error ? error.name : "unknown",
+        trace,
+        path: url.pathname,
+      });
+    });
+    server.close().catch((error: unknown) => {
+      logMcpEvent(log, {
+        event: "mcp.关闭失败",
+        reason: error instanceof Error ? error.name : "unknown",
+        trace,
+        path: url.pathname,
+      });
+    });
   });
 
   try {
     await server.connect(transport);
     await transport.handleRequest(req, res, body);
+    logMcpEvent(log, {
+      event: "mcp.完成",
+      reason: req.method ?? "unknown",
+      trace,
+      path: url.pathname,
+    });
   } catch (error) {
-    log(`MCP 请求处理失败：${error instanceof Error ? error.message : String(error)}`);
+    logMcpEvent(log, {
+      event: "mcp.请求失败",
+      reason: error instanceof Error ? error.name : "unknown",
+      trace,
+      path: url.pathname,
+    });
     if (!res.headersSent) {
       sendJsonRpcError(res, 500, -32_603, "内部错误");
     } else {

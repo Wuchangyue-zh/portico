@@ -17,6 +17,7 @@ import {
   Forbidden,
   LocalGateway,
   UpstreamUnavailable,
+  ValidationError,
 } from "../src/index.ts";
 import type { Adapter } from "../src/index.ts";
 import { CapabilityRegistry } from "../src/index.ts";
@@ -214,6 +215,29 @@ describe("D-11 强制 async 与耗时复核", () => {
     }
   }
 
+  /**
+   * 同步忙等超过上限后抛错。
+   *
+   * 事件循环被占满，网关的 setTimeout 根本没机会触发；execute 返回的 rejected
+   * promise 先被 race 观察到，catch 里才会走到"失败分支也复核耗时"那段。
+   */
+  class BusyWaitThenThrowAdapter implements Adapter {
+    readonly ref = ERP_REF;
+
+    // eslint-disable-next-line @typescript-eslint/require-await -- 这条用例要的正是"没有 await 的同步忙等"
+    async execute(): Promise<Record<string, unknown>> {
+      const deadline = performance.now() + 150;
+      let sink = 0;
+      while (performance.now() < deadline) {
+        sink += 1;
+      }
+      if (sink < 0) {
+        throw new Error("不可达");
+      }
+      throw new Error("忙等之后失败");
+    }
+  }
+
   it("D-11 超时之后才 reject 不产生 unhandledRejection", async () => {
     const rejections: unknown[] = [];
     const listener = (reason: unknown): void => {
@@ -250,6 +274,10 @@ describe("D-11 强制 async 与耗时复核", () => {
   it("D-11 适配器超时后才失败时，报的是超时而不是它的原始错误", async () => {
     // 失败分支同样复核耗时：适配器往往正是因为超时才抛错（连接被掐、上游 504）。
     // 把它的原始错误报上去，调用方会当成业务失败去重试，而实际原因是被网关判了超时。
+    //
+    // 关键：适配器必须**同步忙等**后抛错。用 setTimeout(300) 的话，100ms 的计时器
+    // 先触发、race 先以 UpstreamUnavailable 落定，catch 里看到的已经是超时错误，
+    // 复核分支根本不执行——测试会空转（第 5 轮评审 §2 b）。
     const directory = makeDirectory();
     const idp = makeIdp(directory);
     const actor = actorFor(idp, "U-1001");
@@ -257,7 +285,7 @@ describe("D-11 强制 async 与耗时复核", () => {
     const registry = new CapabilityRegistry();
     registry.register(erpContractWithTimeout(100));
     const adapters = new AdapterRegistry();
-    adapters.register(new LateRejectAdapter());
+    adapters.register(new BusyWaitThenThrowAdapter());
     const gateway = new LocalGateway(registry, adapters, new Auditor());
 
     const error = await gateway
@@ -265,7 +293,8 @@ describe("D-11 强制 async 与耗时复核", () => {
       .catch((cause: unknown) => cause);
 
     expect(error).toBeInstanceOf(UpstreamUnavailable);
-    expect((error as Error).message).not.toContain("超时之后才失败");
+    // 必须是被改写成超时，而不是保留适配器自己的文案
+    expect((error as Error).message).not.toContain("忙等之后失败");
     expect((error as Error).message).toContain("上限");
   });
 
@@ -280,5 +309,68 @@ describe("D-11 强制 async 与耗时复核", () => {
     };
 
     expect(syncAdapter.ref).toBe("adapter://sync");
+  });
+});
+
+describe("D-34 网关强制幂等键格式", () => {
+  /** 记录调用次数的适配器：用来证明非法幂等键根本到不了执行端。 */
+  class CountingAdapter implements Adapter {
+    readonly ref = "adapter://crm/rest-v1";
+    calls = 0;
+
+    // eslint-disable-next-line @typescript-eslint/require-await -- 没有可等待的
+    async execute(): Promise<Record<string, unknown>> {
+      this.calls += 1;
+      return { new_version: 4, note_id: "N-1" };
+    }
+  }
+
+  function crmGateway(): { gateway: LocalGateway; adapter: CountingAdapter } {
+    const adapter = new CountingAdapter();
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const registry = new CapabilityRegistry();
+    registry.registerAll([loadContract(join(EXAMPLES, "crm.customer.update_note.json"))], {
+      publish: true,
+    });
+    return { gateway: new LocalGateway(registry, adapters, new Auditor()), adapter };
+  }
+
+  const NOTE = { customer_id: "C-1001", note: "跟进", expected_version: 3 };
+
+  it("超长、含非法字符或空的幂等键在网关层被拒", async () => {
+    const { gateway, adapter } = crmGateway();
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    // 空串按"缺少幂等键"处理（与 Python 的 `if not idempotency_key` 一致）；
+    // 其余格式非法的键单独指出字段名。
+    for (const key of ["", "a".repeat(129), "has space", "has/slash", "中文键"]) {
+      const error = await gateway
+        .invoke(actor, "crm.customer.update_note", NOTE, { idempotencyKey: key })
+        .catch((cause: unknown) => cause);
+
+      expect(error, JSON.stringify(key)).toBeInstanceOf(ValidationError);
+      const details = (error as ValidationError).details;
+      expect(details["capability_id"], JSON.stringify(key)).toBe("crm.customer.update_note");
+      if (key === "") {
+        expect((error as Error).message).toContain("必须携带幂等键");
+      } else {
+        expect(details["field"], JSON.stringify(key)).toBe("idempotency_key");
+      }
+    }
+
+    // 一次都没到执行端
+    expect(adapter.calls).toBe(0);
+  });
+
+  it("合法字符集的键被接受", async () => {
+    const { gateway, adapter } = crmGateway();
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    await gateway.invoke(actor, "crm.customer.update_note", NOTE, {
+      idempotencyKey: "A.b_c:d-1",
+    });
+
+    expect(adapter.calls).toBe(1);
   });
 });

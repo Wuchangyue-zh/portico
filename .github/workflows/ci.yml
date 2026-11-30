@@ -14,6 +14,7 @@ jobs:
   python:
     name: Python PoC (pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: poc
@@ -39,6 +40,7 @@ jobs:
   typescript:
     name: TypeScript (node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
