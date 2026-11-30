@@ -88,7 +88,7 @@
 | V1.1 工程文档 | ✅ 保留为历史基线；安全设计、契约规范、ADR-001/003/004/005、P01–P12 仍然有效 |
 | 能力契约规范 `specs/capability.schema.json` | ✅ 已落地，含 2 个示例能力、22 条负向校验（含出参结构完整性与 `code_mode` 约束） |
 | 鉴权链 PoC（**mock 实现**） | ✅ P01/P02/P04/P05/P06 在 mock 内通过；支持签名翻页游标；共 97 项测试，其中 26 项待本地 `pytest` 确认。作为 Python 参考实现冻结，将移植为 TypeScript 版 Runtime 原型 |
-| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。Python PoC 按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 做等价移植：第 0–2 步完成（多包仓库骨架、`@portico/contract` 与 30 项测试），第 3 步（runtime）待开工 |
+| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。Python PoC 按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 做等价移植：第 0–3 步完成（`@portico/contract`、`@portico/runtime` 身份/策略/注册中心/网关、mock 适配器；TS 159 项测试通过，Python 97/97；游标与令牌已验证跨语言一致），第 4 步（翻页测试）待开工 |
 | Connect / Console / 身份透传接口 | ❌ 未开始 |
 | 自家系统验证 | ❌ 未开始（M0） |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |

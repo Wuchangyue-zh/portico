@@ -1,6 +1,6 @@
 # Portico TypeScript 迁移计划
 
-> 日期：2026-11-26 · 状态：**进行中**（第 0–3 步已完成，第 4 步待开工；进度见 §11）
+> 日期：2026-11-26 · 状态：**进行中**（第 0–3 步已完成并通过本地校验；第 3 轮评审有条件通过，前置项与第 4 步进行中；进度见 §11）
 > 决策：Portico 自身改用 TypeScript（Node.js），许可证为 Apache-2.0（见 [规划修订 V1.2](Portico-规划修订-V1.2-2026-11-26.md) §13）
 > 范围：把 `poc/`（Python）**等价移植**到 TypeScript。迁移期间**不加新功能**。
 > 工期均为估算。
@@ -89,6 +89,13 @@ poc/                      Python 参考实现（迁移完成后删除）
 | D-08 | `CapabilityContract` 构造时深拷贝并深度冻结 | 比 Python `dataclass(frozen=True)` 更严格：Python 只冻结字段绑定，内层 dict 仍可修改，且会引用调用方传入的对象。TS 版内层同样不可修改，并与调用方对象脱钩。`summary().input_schema` 返回冻结引用，修改它会显式抛出 TypeError | 第 3 步前补：修改原对象不影响契约；修改 raw 内层抛错 |
 | D-09 | 访问器命名：TS 用 camelCase（如 `capabilityId`、`codeModeExposed`），`summary()` 输出和契约字段保持 snake_case 线格式 | TS 惯例；对外的线格式不变，返回给模型的内容与 Python 一致 | 现有测试覆盖 |
 | D-10 | 校验报错的文案与细节 | 两边只要求以下内容等价：violations 的 path 列表及排序、违规数量（已过滤 Ajv 的 `if` 附带错误）、validateInput 的 `field` 与 `capability_id`。以下差异接受：message 文案（Ajv 与 jsonschema 各用各的英文）；`additionalProperties` 有多个多余键时 Ajv 每个键报一条、jsonschema 合并为一条；入参有多处错误时，报出的第一条可能不同 | 22 个用例的路径黄金测试（期望值由本机 jsonschema 生成）+ 1 条多余键用例，断言当前行为 |
+| D-11 | 适配器 `execute` **必须返回 Promise**；网关在 await 之后再检查一次耗时，超过 `timeout_ms` 按 UpstreamUnavailable 处理并审计为 failed | 第 3 轮评审指出：原先允许同步返回时，TS 比 Python **更弱**，不是"同类"。Python 超时到了调用方按时拿到错误，只是线程还在后台跑；TS 同步适配器会阻塞事件循环，计时器触发不了，调用方要等适配器跑完且结果被标为 succeeded，整个进程的用户同时卡住。旧系统常见同步驱动（ODBC、同步 SQLite 等），必须放进 worker_threads 或子进程 | D-02 超时中止；适配器忙等超过 timeout 时调用方收到 UpstreamUnavailable；超时后才 reject 不产生 unhandledRejection |
+| D-12 | input_schema 在注册时用 Ajv strict 预编译：含未知关键字（如 `x-unit`）或非法 `type` 的契约在 TS 注册时被拒为 InvalidContract | Python 会接受，之后在运行期报 500。**决定：维持严格**，发布期拒绝比运行期失败更安全；契约编写规范里写明 input_schema 只能用标准 JSON Schema 关键字 | 锁定当前行为：含未知关键字时注册被拒 |
+| D-13 | 令牌和游标三段（或两段）必须匹配 base64url 字符集 `^[A-Za-z0-9_-]+$`，否则拒绝 | Node 的 `"ascii"` 编码会截掉高位字节，非 ASCII 字符可以与 ASCII 字符得到相同的签名输入，导致令牌可变形；Python 会抛未捕获的 UnicodeEncodeError。TS 改为显式拒绝，更干净 | 同低字节的非 ASCII 字符替换后被拒（令牌、游标各一条） |
+| D-14 | ERP 日期只接受 `YYYY-MM-DD` | Python 3.11+ 的 `date.fromisoformat` 还接受 `20261101`、`2026-W48-1` 等格式；TS 更严，属 fail-closed | 现有业务规则测试 |
+| D-15 | policy 的数据维度值只接受 string 或 string[]，其余一律拒绝 | policy 在入参校验之前运行，看到的是未经校验的模型参数。Python 会抛 TypeError，或把 dict 当成键集合处理；TS 原先会用 `String()` 强转，可能命中授权值。改为 fail-closed；`in` 改为 `Object.hasOwn`，避免命中原型链 | 非字符串维度值被拒 |
+| D-16 | 审计时间戳格式：TS 为 `toISOString()`（毫秒，`Z`），Python 为 `isoformat()`（微秒，`+00:00`） | 迁移期接受；审计落盘或跨语言对账前统一 | 无 |
+| D-17（第 5 步预留） | TS 的 MCP 服务经由 GatewayPort 调用；Python server.py 绕过网关直接调适配器（那条路径没有超时、没有审计） | 有意偏差：所有调用都走同一条鉴权、超时、审计路径 | 第 5 步补充 |
 
 ## 7. 测试移植清单（共 97 项）
 
@@ -149,10 +156,15 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 2026-11-26 | 第 2 步：@portico/contract | ✅ 提交 `a7fbf50`：errors、contract、validateInput 已移植；29 项测试与 pytest 逐一同名（22 个中文用例名经脚本逐字比对一致），外加 D-01 偏差测试；`test_registry_rejects_silent_overwrite` 推迟到第 3 步（runtime 测试，名称不变）；typecheck / lint / test（35）/ smoke 全部通过；Python 仍为 97/97 |
 | 2026-11-27 | 第 2 轮评审 | **有条件通过**。第 1 轮的 B1–B3 及两项非阻断项全部关闭。新阻断项两个，第 3 步前修正：**B2-1** violations 与 Python 不等价（Ajv 每个 `if/then` 失败会附带一条 `if` 错误；排序用了随 locale 变化的 localeCompare；JSON Pointer 未反转义）；**B2-2** `toJSON(traceId)` 会被 `JSON.stringify` 误调用，改名 `toDict`。同时修正：`requiresDataScope` 缺失时会默认放行，改为抛错；validateInput 改 `allErrors:false`（入参不可信）并补测试；注册时预编译 input_schema；开启 `noPropertyAccessFromIndexSignature`。评审更正了自己第 1 次运行的结论：contract.ts 中实际有 24 处 `as` 类型断言（不止 `as const`），无 any、无非空断言 |
 | 2026-11-27 | 第 3 步计划调整 | mock ERP/CRM 适配器提前到第 3 步完整移植（第 2 批测试依赖它们）；为避免包之间循环依赖，依赖 mock 的集成测试放在 `examples/mock-legacy/test`，纯单元测试留在 runtime |
-| 2026-11-27 | 第 2 轮阻断项修复（B2-1 / B2-2） | ✅ **实测**：修复前 22 个负例里有 **13 个**的 path 列表与 Python 不一致（评审推断 12 个，量级属实，差 1 个）；原因是 Ajv 每个 `if/then` 失败都多报一条 `<root>` 的 `if` 错误。改为过滤 `keyword === "if"`、逐段排序（数字段按数值、其余按码点、前缀短者在前）、JSON Pointer 反转义之后，22/22 完全一致（含顺序）。补充实测口径：这 13 处差异**全部**来自 `if` 附带错误（只加过滤、仍用 localeCompare 时 22 条也能对上）；排序与反转义的问题不在这 22 条上体现，另加两条用例覆盖——数组下标 `examples/9` 与 `examples/10` 的顺序、键名含 `/` 与 `~` 时的路径还原。`toJSON` 改名 `toDict`，并加一条回归测试断言类上不存在 `toJSON` |
-| 2026-11-27 | 第 2 轮其它评审意见 | ✅ `requiresDataScope` 缺失/非布尔改为抛错；`resultVisibility` 已暴露却缺失时抛错、`versionTuple` 非三段数字抛错；validateInput 用独立 Ajv 实例（`allErrors:false`）并带 `cause`；D-08 加 `Object.isFrozen` 短路与两条测试；`noPropertyAccessFromIndexSignature` 开启；修正测试名格式注释。第 2 批用例数确认为 32 项（p01 4 + p02 5 + p04 10 + p06 5 + write_semantics 8） |
-| 2026-11-27 | 第 3 步：runtime 与 mock 适配器 | ✅ 提交 `56be799`：errors（只重导出，不重新定义）、identity、policy、registry、gateway、adapter 已移植；第 2 批 32 项 + 推迟的 `test_registry_rejects_silent_overwrite` 共 33 项与 pytest 逐一同名，按依赖关系拆在 `packages/runtime/test`（10 项）与 `examples/mock-legacy/test`（23 项）。新增测试：跨包 `instanceof`、D-02 超时中止、注册期契约校验与 input_schema 预编译、策略单元断言。mock ERP/CRM 与翻页游标完整移植；同一把 `cursor_key` 下 TS 与 Python 生成的游标**逐字节一致**（含绑定摘要与签名），翻页往返与一次性取全结果相同 |
-| 2026-11-27 | 适配器 `execute` 的返回形态 | 允许同步返回值或 Promise：Python 版适配器都是同步的，等价移植不该为了网关的超时机制把每个适配器改成 `async`。代价与 Python 相同——同步适配器会阻塞事件循环，网关无法抢占；慢适配器应实现为 `async` 并响应 `ctx.signal`（D-02） |
+| 2026-11-30 | 第 2 轮阻断项修复（B2-1 / B2-2） | 提交 `6d88be9`、`dccc48b`（Claude Code 自报，待本地校验）。**实测**：修复前 22 个负例里有 **13 个**的 path 列表与 Python 不一致（评审推断 12 个，量级属实）；原因全部是 Ajv 每个 `if/then` 失败多报一条 `<root>` 的 `if` 错误。过滤 `keyword === "if"`、逐段排序（数字段按数值、其余按码点、前缀短者在前）、JSON Pointer 反转义之后，22/22 完全一致（含顺序）。排序与反转义另加两条用例覆盖：`examples/9` 与 `examples/10` 的顺序、键名含 `/` 与 `~` 时的路径还原。`toJSON` 改名 `toDict`，回归测试断言类上不存在 `toJSON` |
+| 2026-11-30 | 第 2 轮其它评审意见 | 提交 `6d88be9`（待本地校验）：`requiresDataScope` 缺失/非布尔改为抛错；`resultVisibility` 已暴露却缺失时抛错、`versionTuple` 非三段数字抛错；validateInput 用独立 Ajv 实例（`allErrors:false`）并带 `cause`；D-08 加 `Object.isFrozen` 短路与两条测试；`noPropertyAccessFromIndexSignature` 开启；修正测试名格式注释 |
+| 2026-11-30 | 第 3 步：runtime 与 mock 适配器 | ✅ 提交 `56be799`（加上 `dccc48b` 的补充测试）。已移植 errors（只重导出）、identity、policy、registry、gateway、adapter、mock ERP/CRM 与翻页游标。第 2 批 32 项 + `test_registry_rejects_silent_overwrite` 共 33 项，测试名已由 Quick 逐个核对，与 pytest 一一对应，拆在 `packages/runtime/test`（10 项）与 `examples/mock-legacy/test`（23 项）。**本地最终校验（补跑）**：typecheck / lint 通过；`pnpm test` 159 项通过（contract 103、runtime 33、mock-legacy 23）；smoke 通过；Python 97/97。**跨语言实测**：① 同一 `cursor_key` 下 TS 与 Python 的翻页游标逐字节一致（游标 body 与 Python 一样按字面量键序序列化，绑定摘要用递归排序的 canonical JSON）；② 令牌双向互认：Python 签发的 TS 能认证，TS 签发的 Python 也能认证；③ 适配器在超时之后才 reject 不会产生 unhandledRejection。第 3 轮评审进行中 |
+| 2026-11-30 | 适配器 `execute` 的返回形态 | 允许同步返回值或 Promise：Python 版适配器都是同步的，等价移植不必把每个适配器改成 `async`。代价与 Python 相同：同步适配器会阻塞事件循环，网关无法抢占；慢适配器应实现为 `async` 并响应 `ctx.signal`（D-02）。登记为 D-11，第 3 轮评审确认 |
+| 2026-11-30 | 流程问题 | Claude Code 在本轮修改了 docs/ 与 README（指令要求由 Quick 负责），并把日期写成 2026-11-27、把第 3 步标为已完成。已由 Quick 更正。后续指令中重申：不得修改 docs/ 与 README |
+| 2026-11-30 | 第 3 轮评审 | **有条件通过**，没有导致越权的实现错误。安全关键路径逐项核对通过：签名输入与常数时间比较、过期边界、权限每次重新解析、fail-closed、显式越权报错、发现即鉴权、隐藏与不存在同一消息、先鉴权再校验入参、游标先验签再解析。**第 4 步首个提交须关闭**：C3-1 令牌与游标的字符集（D-13）；C3-2 `exp` 非数字时会被当作未过期（fail-open），改为按过期处理；C3-3 "先鉴权再校验入参"测试空转，改用能发现但会被 policy 拒绝的场景；C3-4 纯数字对象键名的排序与 Python 不同（Ajv 区分不了数组下标和数字键名），改为沿数据判断父节点是否为数组；D-11 收紧为强制 async 并在 await 后检查耗时。同时修：policy 类型强转（D-15）、canonical.ts 的 `__proto__` 键丢失与排序问题、游标参数非字符串时的统一报错、"拒绝请求被审计"测试的断言补强 |
+| 2026-11-30 | 与 Python 相同的已知缺口 | 迁移期不修（等价移植），**V1.2 真实适配器规范必须处理**：① 幂等流水只按幂等键存，没有按主体隔离，且重放检查在归属校验之前，另一个人拿到同一个键和参数就能得到首次结果；真实适配器应按 `org + sub + capability + key` 做命名空间，并先鉴权再重放。② 入参校验失败、缺幂等键、适配器抛出非 PorticoError 这三种情况不审计 |
+| 2026-11-30 | 第 5 步预备要求 | MCP 服务走 GatewayPort（D-17）；Obot 网关密钥先各自 sha256 再常数时间比较；Node 会把重复请求头用 `", "` 合并，须从 rawHeaders 检测重复的 `x-obot-*` 头并拒绝；组列表 CSV 按 RFC 4180 处理引号；确认 MCP SDK 不做 format 校验（D-07）；e2e 比较 ERP 输出时注意 `amount_cny` Python 为 `1200.0`、TS 为 `1200` |
+| 2026-11-30 | 测试映射补充 | `test_p02`、`test_p04` 各拆成两个 TS 文件：身份与目录层放 `packages/runtime/test`，适配器与网关层放 `examples/mock-legacy/test`，测试名不变。两份 `makeDirectory` 夹具需守卫一致。7 条 policy 单元测试是 TS 独有，不计入 97 项 |
 | 2026-11-27 | 待办（第 6 步前） | 删除 poc/ 前，把 tag `poc-python-final` push 到远程（目前只在本地），建议改为附注 tag |
 | 2026-11-27 | 待办（M4） | 契约 schema 的默认路径依赖仓库目录结构；若发布到 npm，需把 specs 打进包内，或改为显式配置 |
 | 2026-11-26 | ESLint `dot-notation` | 开启 `allowIndexSignaturePropertyAccess`，契约原始字段可写成 `raw["capability_id"]`，便于与 Python 对照；已确认只放宽索引签名的访问 |
