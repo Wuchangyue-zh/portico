@@ -260,9 +260,13 @@ describe("test_erp_pagination.py", () => {
     expect(error).toBeInstanceOf(ValidationError);
     expect((error as Error).message).not.toContain(CURSOR_ERROR_FRAGMENT);
     expect(erp.upstreamCalls).toBe(before);
-    // 入参校验失败发生在适配器之前，也不会有"执行失败"的审计（Python 同样如此，
-    // 属已知缺口，见迁移计划 §11 的"与 Python 相同的已知缺口"②）
-    expect(memoryEvents(gateway.auditor).length).toBe(auditBefore);
+    // 翻转（持久化设计 §2 P3）：入参校验失败现在**要**审计。原来这里断言
+    // "审计条数不变"，对应的是 Python 版的已知缺口②；补上之后应当是 +1，
+    // 且那条审计的 reason 是 VALIDATION_ERROR、decision 是 deny。
+    const after = memoryEvents(gateway.auditor);
+    expect(after.length).toBe(auditBefore + 1);
+    expect(after.at(-1)?.reason).toBe("VALIDATION_ERROR");
+    expect(after.at(-1)?.decision).toBe("deny");
   });
 
   it("test_rejected_cursor_is_audited", async () => {

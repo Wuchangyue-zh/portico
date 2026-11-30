@@ -1,6 +1,6 @@
 {
   "capability_id": "crm.customer.update_note",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "system_id": "crm",
   "business_domain": "crm.customer",
   "display_name": "更新客户跟进备注",
@@ -24,6 +24,7 @@
       "expected_version": {
         "type": "integer",
         "minimum": 1,
+        "maximum": 9007199254740991,
         "description": "调用方读取到的客户记录版本号。用于乐观锁——版本已变化说明他人先改过，必须重新读取后再提交，避免覆盖。"
       }
     }

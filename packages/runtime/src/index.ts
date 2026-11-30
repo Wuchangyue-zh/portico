@@ -12,6 +12,7 @@ export * from "./gateway.ts";
 // 幂等键的格式约束（D-34）：网关与 MCP schema 共用同一份定义
 export * from "./idempotency.ts";
 // 审计与幂等存储的接口 + 内存实现（持久化设计 §3）
+export * from "./canonical.ts";
 export * from "./audit.ts";
 export * from "./idempotency-store.ts";
 

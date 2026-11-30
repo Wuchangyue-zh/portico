@@ -112,7 +112,9 @@ describe("gateway 的调用顺序", () => {
         // 翻转自 "error"：设计 §4 的 audit_events.result_status 只有
         // pending/succeeded/failed/rejected 四个取值，"error" 不在其中。
         expect(last?.resultStatus).toBe("failed");
-        expect(last?.reason).toContain("未找到适配器");
+        // 翻转自 "未找到适配器"（错误文案）：审计的 reason 现在统一记错误码，
+        // 文案会随实现变化，错误码才是可查询、可聚合的字段。
+        expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
       });
   });
 });
