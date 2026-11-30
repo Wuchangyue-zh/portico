@@ -88,7 +88,7 @@
 | V1.1 工程文档 | ✅ 保留为历史基线；安全设计、契约规范、ADR-001/003/004/005、P01–P12 仍然有效 |
 | 能力契约规范 `specs/capability.schema.json` | ✅ 已落地，含 2 个示例能力、22 条负向校验（含出参结构完整性与 `code_mode` 约束） |
 | 鉴权链 PoC（**mock 实现**） | ✅ P01/P02/P04/P05/P06 在 mock 内通过；支持签名翻页游标；共 97 项测试，其中 26 项待本地 `pytest` 确认。作为 Python 参考实现冻结，将移植为 TypeScript 版 Runtime 原型 |
-| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。Python PoC 按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 做等价移植：第 0–3 步完成（`@portico/contract`、`@portico/runtime` 身份/策略/注册中心/网关、mock 适配器；TS 159 项测试通过，Python 97/97；游标与令牌已验证跨语言一致），第 4 步（翻页测试）待开工 |
+| 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。Python PoC 按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 做等价移植：第 0–4 步完成（`@portico/contract`、`@portico/runtime` 身份/策略/注册中心/网关、mock 适配器与翻页游标；已移植 74/97，TS 共 211 项测试通过，Python 97/97；游标与令牌已验证跨语言一致），第 5 步（MCP 服务与 Obot 归属头）待开工 |
 | Connect / Console / 身份透传接口 | ❌ 未开始 |
 | 自家系统验证 | ❌ 未开始（M0） |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |
@@ -103,6 +103,7 @@
 | [`docs/Portico-规划修订-V1.2-2026-11-26.md`](docs/Portico-规划修订-V1.2-2026-11-26.md) | **当前规划**：开源定位、四层形态、接入路径、权限模型、开源策略、里程碑、风险、待拍板事项与被否决的方案 |
 | [`docs/Portico-M0内部验证材料-2026-11-26.md`](docs/Portico-M0内部验证材料-2026-11-26.md) | M0 材料：系统清单、第一个模块与办公任务的选择、权限规则采集（含源码位置）、legacy2mcp 基线检查表 |
 | [`docs/Portico-TypeScript迁移计划-2026-11-26.md`](docs/Portico-TypeScript迁移计划-2026-11-26.md) | Python PoC → TypeScript 的等价移植计划：目标结构、选型、模块对应、行为偏差清单、97 项测试移植清单与验收标准 |
+| [`docs/Portico-持久化设计-2026-11-30.md`](docs/Portico-持久化设计-2026-11-30.md) | 审计与幂等落库的设计稿（PostgreSQL）：表结构、按调用人隔离的幂等流程、超时后结果不确定的处理、数据库角色、迁移与测试；排在迁移第 6 步之后实施 |
 | [`docs/Portico-竞品分析-2026-11-26.xlsx`](docs/Portico-竞品分析-2026-11-26.xlsx) | 国内外 41 个产品的对比（含源码生成类工具）与差异化分析；其中的"建议调整"是当日快照，以 V1.2 为准 |
 | [`docs/Portico-工程文档合订本-V1.1.md`](docs/Portico-工程文档合订本-V1.1.md) | V1.1 基线主文档；定位、里程碑与 ADR-002 的底座结论已由 V1.2 取代 |
 | [`docs/Portico-软件工程项目文档-V1.1.docx`](docs/Portico-软件工程项目文档-V1.1.docx) | V1.1 基线的 Word 版 |
