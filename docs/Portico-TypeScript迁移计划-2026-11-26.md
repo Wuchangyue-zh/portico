@@ -1,6 +1,6 @@
 # Portico TypeScript 迁移计划
 
-> 日期：2026-11-26 · 状态：**进行中**（第 0–4 步已完成并通过本地校验，已移植 74/97；第 4 轮评审有条件通过，第 5 步待开工；进度见 §11）
+> 日期：2026-11-26 · 状态：**进行中**（第 0–5 步已完成并通过本地校验，**已移植 97/97**；第 5 轮评审有条件通过，正在修复，之后进入第 6 步验收；进度见 §11）
 > 决策：Portico 自身改用 TypeScript（Node.js），许可证为 Apache-2.0（见 [规划修订 V1.2](Portico-规划修订-V1.2-2026-11-26.md) §13）
 > 范围：把 `poc/`（Python）**等价移植**到 TypeScript。迁移期间**不加新功能**。
 > 工期均为估算。
@@ -100,6 +100,20 @@ poc/                      Python 参考实现（迁移完成后删除）
 | D-19 | canonical JSON 遇到 `undefined`、函数、symbol、bigint 时抛 TypeError；`JSON.stringify` 会静默丢键。**第 5 步补齐**：原型不是 `Object.prototype` 或 `null` 的对象（Date、Map、Set、类实例，当前会输出 `{}`）以及稀疏数组（当前输出非法 JSON），同样抛 TypeError | 丢键或塌缩会让不同请求得到同一个指纹，削弱幂等冲突检测；从 JSON.parse 来的入参不会出现这些值 | canonical 测试 |
 | D-20（已知差异） | 数值规范形式与 Python 不同：`1`/`1.0`；`-0.0`（TS `0`）；`1e16 ≤ \|x\| < 1e21`（TS 整数形式，Python `1e+16`）；`1e-7 < \|x\| < 1e-4`（TS `0.00001`，Python `1e-05`）；指数位数（TS `1e-7`，Python `1e-07`）；`1e400`（TS `null`，Python `Infinity`）；**超过 2^53 的整数在 TS 内部会碰撞**（两个不同的值得到同一个指纹）。**已可达**：crm 的 `expected_version` 为 integer 且没有 maximum，`1.0`、`1e16`、大整数都能通过两边 schema 并进入幂等指纹 | 目前指纹不跨语言比对，不阻断。**V1.2 前必须处理**：给整数参数规定 `maximum ≤ 2^53-1`，或规定数值的规范形式 | 无（注释已写入 canonical.ts） |
 | D-21（第 5 步） | MCP 层不用 zod 解析入参：用底层 `Server` + `setRequestHandler(CallToolRequestSchema)`，tools/list 返回契约原始 JSON Schema，入参原样交给 `GatewayPort.invoke`，由 Ajv 统一校验 | zod v4 的 `z.object` 默认剥掉未知键，会抹掉 `additionalProperties:false` 的拒绝语义，还可能做类型转换或补默认值，违反 D-01/D-07 | 第 5 步：多余键被拒；`__proto__` 键被拒；字符串形式的数字不被转换；不做 format 校验 |
+| D-21 补充（第 5 步实测） | 已读 SDK 1.32.2 源码确认：底层 `Server` 只用 `z.record(z.string(), z.unknown())` 检查 `arguments`，不剥键、不转换、不做 format 校验；高层 `McpServer.validateToolInput` 才会返回 zod 改写后的数据，因此不用它。**实测发现**：`z.record` 用普通对象装配结果，顶层 `__proto__` 键在到达 handler 之前就被静默丢掉，所以"`__proto__` 键被拒"只能在 HTTP 层做：`parseJsonStrict` 用 reviver 拒绝任意层级的 `__proto__`。**约束：以后新增任何传输方式（stdio、内存等）都必须补上同等的原始报文检查** | `mcp_request_shape.test.ts`、`mcp_http.test.ts` |
+| D-22 | 幂等键是传输层参数：只对有副作用的能力注入到 tools/list 的 input_schema，交给网关前剥离；只读工具的 schema 与契约原文逐字节相同 | Python 把它当普通工具参数；但它不属于业务契约，留在参数里会被 `additionalProperties:false` 拒掉，放宽 Ajv 又会污染"参数即契约" | 注入、剥离、非字符串被拒；只读 schema 原文一致 |
+| D-23 | 不再在 MCP 层补 `page_size` 默认值 | Python FastMCP 从函数签名得到 `page_size=30`；TS 只传契约声明的参数。适配器内部仍有 `?? 30`，行为一致，但模型看到的 schema 里没有默认值 | e2e |
+| D-24 | `list_capabilities` 是控制工具，没有对应契约；入参 schema 为 `{}` 且 `additionalProperties:false` | 与 Python 相同 | e2e |
+| D-25 | 每个请求新建 Server 与 Transport，归属逐请求解析，不按会话缓存 actor | 对应第 5 步预备要求 ⑧；开销可忽略 | HTTP 层测试 |
+| D-26 | `PORTICO_GATEWAY_SECRET` 至少 16 个字符，否则拒绝启动 | Python 只检查非空；fail-closed 收紧 | 进程级退出码 1 测试 |
+| D-27 | 默认监听 `127.0.0.1`（Python 为 `0.0.0.0`） | 归属头没有签名，网络隔离才是真正边界；需要对外时显式配置 | 无 |
+| D-28 | 适配器超时后才 reject 的业务错误，也按超时（UPSTREAM_UNAVAILABLE）报告 | D-11 reject 分支复核的副作用；"超时优先"可防止调用方把超时当作明确失败去重试。**已接受**（2026-11-30） | D-11 reject 分支测试 |
+| D-29 | 组头 CSV 中引号外出现 CR/LF 时，TS 直接抛 Unauthorized；Python `csv.reader` 抛 `csv.Error`（非 PorticoError，即 500） | 经 HTTP 不可达（头值不能含 CR/LF），但 `parseGroups` 是导出 API，显式拒绝属于 fail-closed | 锁定用例 |
+| D-30 | 受关注的头（5 个 `x-obot-*` 加网关密钥头）重复出现时返回 HTTP 400；Python/Starlette 取第一个值 | 两个值不一致时，合并或取第一个都可能被利用 | `mcp_http` raw socket 用例 |
+| D-31 | 受关注的头长度超过 2048 时返回 Unauthorized，且先于密钥比对；Python 不限长度 | 防 DoS | 待补 |
+| D-32 | HTTP 层三项收紧：请求体上限 1MB（400）；任意层级出现 `__proto__` 键（400）；非 `/mcp` 路径（404）。Python 都没有 | `__proto__` 在 SDK 的 zod 解析中会被丢掉或替换原型，只能在原始报文层拦截 | `mcp_http` |
+| D-33（已知等价缺口） | initialize、tools/list 和 GET SSE 不校验网关密钥；tools/list 也不按调用人过滤。与 Python 相同 | 等价移植。**本轮在 HTTP 层先对所有请求校验网关密钥**（不改变 tools/list 的过滤语义）；按调用人过滤排进 V1.2 | HTTP 层测试 |
+| D-34 | 幂等键格式由网关强制：长度 1–128，字符集 `[A-Za-z0-9._:-]`；注入的 schema 加上同样的约束；契约若声明 `idempotency_key` 字段则注册失败 | 幂等键由模型填写，必须有上限和字符集限制；与持久化设计的 `length BETWEEN 1 AND 200` 相容 | 待补 |
 
 ## 7. 测试移植清单（共 97 项）
 
@@ -175,6 +189,11 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 2026-11-30 | 第 5 步首个提交须完成（第 4 轮条件） | ① 补强 4 条翻页测试（与 Python 版同样可能空转，属对 Python 测试的加强）：`[region]` 等参数化用例、tampered、another_instance 均先断言 `cursor` 非 null，并断言 message 为 CURSOR_ERROR；malformed 用例再断言审计条数不变、message 不含"游标无效"；② erp `#binding` 改用 `Object.fromEntries`（`query[key]=value` 会吞掉 `__proto__`），区域排序改用码点比较；③ D-11 在 reject 分支也复核耗时，并补 `@ts-expect-error` 同步适配器的类型层测试；④ policy 显式拒绝空数组 `[]`；⑤ 补 `"exp":1e400` 原始载荷用例；⑥ 黄金密钥实为 33 字节，改正命名，并加一个非 ASCII 区域名的黄金向量；⑦ D-19 补齐非普通对象与稀疏数组；⑧ C3-3 测试补断言审计 reason 含"超出授权范围"；⑨ 可选：契约 input_schema 的结构守卫 |
 | 2026-11-30 | 第 5 步遗留 | 两份 `makeDirectory` 夹具（runtime 与 mock-legacy）仍是复制关系，需加一致性守卫或抽成仅 dev 依赖的测试工具包 |
 | 2026-11-30 | 数据库（用户决定） | 本地 PostgreSQL **只用于 Portico 自身的持久化**（审计、幂等），**在迁移第 5、6 步完成之后实施**；迁移期间仍用 mock 数据，保持与 Python 的对照基准。业务数据仍归旧系统（ADR-004），Portico 不直连 ERP 库。设计见 [持久化设计](Portico-持久化设计-2026-11-30.md)，其中解决了第 3 轮评审的两个已知缺口（幂等按调用人隔离、三类失败补审计）以及 D-16。连接串只从环境变量 `PORTICO_DATABASE_URL` 读取，不入库；迁移的第 5、6 步不连接数据库 |
+| 2026-11-30 | 第 4 轮条件 | ✅ 提交 `1ec2645`：①–⑨ 全部完成。翻页测试加强经**反向探针**验证：让 `next_cursor` 恒为 null 后，14 条里 12 条失败，通过的 2 条本就不依赖游标。黄金密钥更名为 `portico-golden-cursor-key-33bytes`，新增非 ASCII 区域向量，两条均由 Python 生成并逐字节相等。夹具遗留项：抽成仅 dev 依赖的私有包 `@portico/test-fixtures`（消除而非仅发现不一致，不进生产依赖图） |
+| 2026-11-30 | 第 5 步：MCP 服务与 Obot 归属头 | ✅ 提交 `283ea5d`：`runtime/src/integrations/obot.ts`、`runtime/src/mcp/{server,http,main}.ts`、`scripts/{demo,mcp-server,smoke-mcp}.ts`。`test_mcp_attribution.py` 12 项（runtime）与 `test_mcp_e2e.py` 11 项（mock-legacy）名称一一对应。另有 CSV 黄金向量 11 例（期望值由本机 `csv.reader` 生成）、HTTP 层 14 项（含 raw socket 重复头）、请求形态 10 项。**本地校验**：typecheck（含 scripts）、lint 通过；`pnpm test` 298 项（contract 107、runtime 88、mock-legacy 98、test-fixtures 5）；smoke:node、**smoke:mcp**（真实 MCP 客户端经 streamable HTTP：工具列表、带身份调用成功、越权被拒、无密钥被拒）、demo 均通过；Python 97/97。**累计移植 97/97**。CI 尚无真实 GitHub Actions 运行记录（未 push） |
+| 2026-11-30 | 持久化设计待拍板事项（用户授权 Quick 决定） | 第 10 节 1–4 项全部按建议接受：幂等由网关统一处理；只读操作审计 fail-closed；写操作记 attempt + outcome 两条审计；幂等记录保留 24 小时 |
+| 2026-11-30 | 第 5 轮评审 | **有条件通过**。核心信任链成立：密钥 sha256 后常数时间比较、rawHeaders 层拒绝重复头、`__proto__` 拒绝、组策略用 Map、`customer_owner` 只取本人、所有工具调用都经 GatewayPort。实测：CSV 41 组中 38 组与 `csv.reader` 一致，其余 3 组是引号外 CR/LF（D-29）；`pythonStrip` 枚举全部码点，与 `str.isspace()` 零差异；两条黄金向量由 Python 重算一致。**阻断项 B5-1**：`http.ts` 中 `new URL()` 在 try 之外，`void handleRequest()` 没有 catch，`GET //[` 这类请求目标会导致未处理的 rejection，进程退出（推断，须复现）。**测试空转**：D-11/D-28 reject 分支（`LateRejectAdapter` 用非阻塞计时器，新分支根本没执行）、码点排序（向量只含 BMP 字符，分不出两种排序）、D-21 format 用例（传的是合法日期）、只读 schema 用例（自己和自己比）。**未关闭**：预备要求 ⑩（`authenticate` 运行时类型判断、`sub` 须为 string）；D-26 只在读环境变量时检查，构造函数不检查；D-27 中 `PORTICO_HOST=""` 会绑到所有地址。与 Claude Code 汇报不一致的 7 处见评审报告 §2 |
+| 2026-11-30 | 第 6 步前置条件（第 5 轮） | ① B5-1：先复现，再修（URL 解析失败返回 400；handler 兜底 catch；close 的 rejection 接 catch），并补回归测试；② D-11/D-28 测试改为"同步忙等后 throw"，用反向探针证明删掉复核分支后测试失败；③ 增补平面字符（U+1F600）与 U+FF5E 的区域黄金向量，由 Python 生成，用反向探针证明改回默认 `sort()` 后测试失败；④ D-26/D-27：长度检查同时放进构造函数，拒绝全空白密钥；HOST/PORT 为空串时按非法处理；端口须为 `^\d+$` 且在 1–65535 之间；补测试；⑤ D-21：用真实 MCP 客户端经 HTTP 发送 `extra:1`、`page_size:"30"`、非法日期，验证到达网关时都未被改写；补 `"\u005f_proto__"` 用例；`runTool` 入口把参数拷到 null 原型对象上，并断言原型；`gateway.ts` 在 effectiveParams 为空时改为拷贝；修正两条空转用例；⑥ 关闭 ⑩；⑦ D-34；⑧ D-33：HTTP 层先校验网关密钥；⑨ CI 的 job 加 `timeout-minutes`，spawn 测试加超时和 kill；⑩ 处理 test-fixtures 的循环依赖，修正 `server.ts:282`、`main.ts:100` 的注释，`erp.ts:106` 补换行，`policy.ts` 注释；⑪ MCP 层的拒绝与错误补结构化日志（不含头值和密钥）。**已知缺口②的范围扩大**：MCP 层的认证失败、重复头、请求体被拒都不审计，留待持久化时一并处理，届时翻转 malformed 用例的"审计条数不变"断言。**SDK 风险**：底层 `Server` 在 SDK 中已标为 deprecated，升级 v2 前须重新评估 D-21 |
 | 2026-11-27 | 待办（第 6 步前） | 删除 poc/ 前，把 tag `poc-python-final` push 到远程（目前只在本地），建议改为附注 tag |
 | 2026-11-27 | 待办（M4） | 契约 schema 的默认路径依赖仓库目录结构；若发布到 npm，需把 specs 打进包内，或改为显式配置 |
 | 2026-11-26 | ESLint `dot-notation` | 开启 `allowIndexSignaturePropertyAccess`，契约原始字段可写成 `raw["capability_id"]`，便于与 Python 对照；已确认只放宽索引签名的访问 |
