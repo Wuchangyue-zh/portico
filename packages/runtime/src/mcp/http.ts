@@ -135,9 +135,30 @@ function nextTrace(): string {
   return `mcp_${Date.now().toString(36)}_${traceCounter.toString(36)}`;
 }
 
-/** 把事件写成一行 JSON。logger 缺省时什么也不做。 */
+/**
+ * 默认 logger：写 **stderr**，不写 stdout。
+ *
+ * 现在只有 HTTP 传输，写 stdout 看不出问题；一旦加 stdio 传输，stdout 就是
+ * 协议通道，任何非 JSON-RPC 的字节都会破坏协议。现在就挪到 stderr。
+ */
+export const stderrLogger: Logger = (line: string): void => {
+  console.error(line);
+};
+
+/**
+ * 把事件写成一行 JSON。
+ *
+ * logger 是调用方注入的，可能抛错（写日志失败、磁盘满、上游 logger 有 bug）。
+ * 这里必须吞掉：否则异常会顺着 handleRequest → 外层 .catch 走，把一次成功的
+ * 请求变成 500；外层 .catch 里又会调 logger，再抛一次就变成未处理拒绝——
+ * 与 B5-1 同一类故障。日志永远不能拖垮请求。
+ */
 export function logMcpEvent(log: Logger, event: McpLogEvent): void {
-  log(JSON.stringify(event));
+  try {
+    log(JSON.stringify(event));
+  } catch {
+    // 有意吞掉：见上
+  }
 }
 
 export interface McpHttpServerOptions {

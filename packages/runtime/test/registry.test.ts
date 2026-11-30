@@ -123,3 +123,42 @@ describe("registry 的注册期检查", () => {
     expect(visible.map((summary) => summary.capability_id)).toEqual(["erp.order.search"]);
   });
 });
+
+describe("D-34 契约不得声明 idempotency_key", () => {
+  it("注册期就拒绝声明了 idempotency_key 的契约", () => {
+    // idempotency_key 是传输层参数：MCP 层会注入它、再从参数里剥掉，
+    // 契约里再声明一份就会被静默覆盖，让调用方以为传了个业务字段。
+    const raw = loadContract(join(EXAMPLES, "crm.customer.update_note.json")).raw;
+    const declared = new CapabilityContract({
+      ...raw,
+      status: "published",
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["customer_id", "note", "expected_version", "idempotency_key"],
+        properties: {
+          customer_id: { type: "string", description: "客户 ID" },
+          note: { type: "string", description: "备注" },
+          expected_version: { type: "integer", description: "版本号" },
+          idempotency_key: { type: "string", description: "契约里不该出现" },
+        },
+      },
+    });
+    const registry = new CapabilityRegistry();
+
+    expect(() => {
+      registry.register(declared);
+    }).toThrow(InvalidContract);
+    expect(() => {
+      registry.register(declared);
+    }).toThrow(/idempotency_key/);
+  });
+
+  it("不声明它的契约照常注册（避免守卫过宽）", () => {
+    const registry = new CapabilityRegistry();
+
+    expect(() => {
+      registry.register(publishedErp());
+    }).not.toThrow();
+  });
+});

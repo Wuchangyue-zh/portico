@@ -322,3 +322,111 @@ describe("归属层与策略层的衔接", () => {
     expect(registry.canDiscover(actor, contract as never)).toBe(false);
   });
 });
+
+describe("D-29 引号外的 CR/LF 一律拒绝", () => {
+  // Python 的 csv.reader 在引号外的字段里遇到 CR/LF 会抛 csv.Error（不是 PorticoError，
+  // 在 Python 版里就是 500）。TS 显式抛 Unauthorized：经 HTTP 不可达（头值不能含 CR/LF），
+  // 但 parseGroups 是导出 API，fail-closed 更合适。
+  //
+  // 比 Python 更严的一处：Python 接受"行尾"的 CR/LF（当作记录终止符，如 "a,b\r" → ['a','b']），
+  // 这里连行尾也拒绝。经 HTTP 同样不可达，方向是 fail-closed。
+
+  it("未加引号的字段里出现 CR 时抛 Unauthorized", () => {
+    expect(() => parseCsvLine("a\rb")).toThrow(Unauthorized);
+  });
+
+  it("未加引号的字段里出现 LF 时抛 Unauthorized", () => {
+    expect(() => parseCsvLine("a\nb")).toThrow(Unauthorized);
+  });
+
+  it("引号闭合之后的未加引号片段里出现 CR 时抛 Unauthorized", () => {
+    // `"a"b\rc`：引号内的 a 没问题，闭合后的 b\rc 是未加引号字段
+    expect(() => parseCsvLine('"a"b\rc')).toThrow(Unauthorized);
+  });
+
+  it("行尾的 CR/LF 也拒绝（比 Python 严，fail-closed）", () => {
+    expect(() => parseCsvLine("a,b\r")).toThrow(Unauthorized);
+    expect(() => parseCsvLine("a,b\n")).toThrow(Unauthorized);
+  });
+
+  it("引号内的 CR/LF 照常接受（Python 同样接受，多行记录）", () => {
+    expect(parseCsvLine('"a\rb"')).toEqual(["a\rb"]);
+    expect(parseCsvLine('"a\nb",c')).toEqual(["a\nb", "c"]);
+  });
+
+  it("parseGroups 也拒绝：组声明里出现引号外 CR/LF", () => {
+    expect(() => parseGroups("a\rb")).toThrow(Unauthorized);
+    expect(() => parseGroups("portico-sales-south\nportico-readonly")).toThrow(Unauthorized);
+    // 引号里的换行仍然可以
+    expect(parseGroups('"a\nb",c')).toEqual(new Set(["a\nb", "c"]));
+  });
+
+  it("正常输入不受影响", () => {
+    expect(parseGroups("a,b,c")).toEqual(new Set(["a", "b", "c"]));
+    expect(parseGroups("")).toEqual(new Set());
+  });
+});
+
+describe("D-31 受关注头的长度上限", () => {
+  const TOO_LONG = "x".repeat(2049);
+
+  it("超过 2048 字符的头被拒，并指出是哪个头", () => {
+    const error = (() => {
+      try {
+        CallerAttribution.fromHeaders(headers({ [HDR_USER_NAME]: TOO_LONG }), {
+          gatewaySecret: SECRET,
+        });
+        return null;
+      } catch (caught) {
+        return caught;
+      }
+    })();
+
+    expect(error).toBeInstanceOf(Unauthorized);
+    expect((error as Unauthorized).details["header"]).toBe(HDR_USER_NAME);
+  });
+
+  it("恰好 2048 字符可以接受（上限是闭区间）", () => {
+    const attribution = CallerAttribution.fromHeaders(
+      headers({ [HDR_USER_NAME]: "x".repeat(2048) }),
+      { gatewaySecret: SECRET },
+    );
+
+    expect(attribution.userName.length).toBe(2048);
+  });
+
+  it("长度检查发生在密钥比对之前", () => {
+    // 给一个错误密钥 + 一个超长头：必须先报"过长"。
+    // 反过来的话，攻击者可以用超长头做密钥探测的侧信道。
+    const error = (() => {
+      try {
+        CallerAttribution.fromHeaders(
+          headers({ [HDR_GATEWAY_SECRET]: "wrong-secret", [HDR_IDP_GROUPS]: TOO_LONG }),
+          { gatewaySecret: SECRET },
+        );
+        return null;
+      } catch (caught) {
+        return caught;
+      }
+    })();
+
+    expect(error).toBeInstanceOf(Unauthorized);
+    expect((error as Unauthorized).details["header"]).toBe(HDR_IDP_GROUPS);
+    expect((error as Error).message).toContain("过长");
+    expect((error as Error).message).not.toContain("不匹配");
+  });
+
+  it("缺少密钥时，超长头也先被报出来", () => {
+    const error = (() => {
+      try {
+        CallerAttribution.fromHeaders({ [HDR_USER_ID]: TOO_LONG }, { gatewaySecret: SECRET });
+        return null;
+      } catch (caught) {
+        return caught;
+      }
+    })();
+
+    expect(error).toBeInstanceOf(Unauthorized);
+    expect((error as Unauthorized).details["header"]).toBe(HDR_USER_ID);
+  });
+});

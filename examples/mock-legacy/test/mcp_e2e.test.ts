@@ -202,8 +202,11 @@ describe("test_mcp_e2e.py", () => {
     const scriptPath = join(REPO_ROOT, "scripts", "mcp-server.ts");
     const env = { ...process.env };
     delete env["PORTICO_GATEWAY_SECRET"];
-    // 万一真的启动了，绑 0 端口，不占用开发机上的 8099
-    env["PORTICO_PORT"] = "0";
+    // 万一回归导致服务真的启动起来，用一个高位端口，不占用开发机上的 8099。
+    // 这里不能写 "0"：D-35 起 PORTICO_PORT 只接受 1–65535（随机端口只走
+    // startMcpServer({ port: 0 }) 这个参数）。写 0 会让进程在配置阶段就退出，
+    // "stderr 含 PORTICO_GATEWAY_SECRET" 那条断言就失去区分力了。
+    env["PORTICO_PORT"] = "18099";
 
     const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
       const child = spawn(process.execPath, [scriptPath], { env, stdio: ["ignore", "pipe", "pipe"] });

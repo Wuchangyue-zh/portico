@@ -8,7 +8,7 @@ import type { Server } from "node:http";
 
 import { PorticoError } from "../errors.ts";
 import type { Logger } from "./http.ts";
-import { createMcpHttpServer, listen } from "./http.ts";
+import { createMcpHttpServer, listen, stderrLogger } from "./http.ts";
 import type { McpServerConfig, PorticoMcpApp } from "./server.ts";
 import { readConfigFromEnv } from "./server.ts";
 
@@ -77,11 +77,8 @@ export interface MainOptions {
  */
 export async function main(options: MainOptions): Promise<number> {
   const env = options.env ?? process.env;
-  const log =
-    options.log ??
-    ((message: string): void => {
-      console.log(message);
-    });
+  // 默认写 stderr：stdout 留给将来的 stdio 传输（那是协议通道）。
+  const log = options.log ?? stderrLogger;
 
   let config: McpServerConfig;
   try {

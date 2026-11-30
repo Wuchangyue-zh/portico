@@ -335,6 +335,31 @@ export function errorKind(error: unknown): string {
   return typeof error;
 }
 
+/**
+ * 记一行内部错误日志。只记构造函数名，不记 message/stack——
+ * 那两者可能带上游数据（客户名、订单号、SQL 片段）。
+ */
+function logInternalError(
+  logger: McpToolLogger | undefined,
+  context: { trace: string; toolName: string },
+  error: unknown,
+): void {
+  if (logger === undefined) {
+    return;
+  }
+  const event: McpInternalErrorEvent = {
+    event: "mcp.internal_error",
+    reason: errorKind(error),
+    trace: context.trace,
+    tool: context.toolName,
+  };
+  try {
+    logger(JSON.stringify(event));
+  } catch {
+    // 日志不能拖垮请求：logger 是调用方注入的，可能自己坏掉
+  }
+}
+
 function toText(payload: unknown): { type: "text"; text: string }[] {
   return [{ type: "text", text: JSON.stringify(payload, null, 2) }];
 }
@@ -371,15 +396,7 @@ async function runTool(
     }
     // 非平台错误：回给调用方的仍然只有 INTERNAL（细节不外泄），
     // 但**必须记一行日志**——否则这类失败在服务端既无审计也无痕迹。
-    // 只记构造函数名：message 与 stack 可能带上游数据。
-    options.logger?.(
-      JSON.stringify({
-        event: "mcp.internal_error",
-        reason: errorKind(error),
-        trace: options.trace,
-        tool: options.toolName,
-      } satisfies McpInternalErrorEvent),
-    );
+    logInternalError(options.logger, options, error);
     const payload: ToolResponse = {
       status: "failed",
       error: { code: "INTERNAL", message: "服务内部错误" },
@@ -450,6 +467,8 @@ export function buildMcpServer(app: PorticoMcpApp, options: McpServerToolsOption
             }),
           };
         }
+        // 与 runTool 同样的处理：细节不外泄，但**必须记一行**。
+        logInternalError(logger, { trace, toolName: request.params.name }, error);
         return {
           content: toText({
             status: "failed",
