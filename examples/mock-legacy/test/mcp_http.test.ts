@@ -18,6 +18,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import {
   MAX_BODY_BYTES,
   PorticoMcpApp,
+  type AuditSink,
   findDuplicateHeaders,
   parseJsonStrict,
   startMcpServer,
@@ -905,5 +906,86 @@ describe("D-21 tools/list 的 schema 经线路与契约原文一致", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+/** createDemoApp 内部是 LocalGateway，审计落点可以直接取；类型上 GatewayPort 没有它。 */
+function auditorOf(app: PorticoMcpApp): AuditSink {
+  return (app.gateway as unknown as { auditor: AuditSink }).auditor;
+}
+
+describe("S-9 工具返回里带本次调用的 trace_id", () => {
+  it("成功调用返回的 payload 里有 trace_id，且能用它在审计里定位到这一次", async () => {
+    // §15 第 3 条要求 smoke 按**本次调用**的 trace 查审计，而不是"取最近一条"。
+    // 要做到这点，trace 必须从工具返回里带出来——它本来就在 InvocationResult 上，
+    // 只是原来没进 payload。错误响应早就有 trace_id（details 里），成功响应现在一致。
+    const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const server = await startMcpServer({
+      app: demo,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+    });
+    running.push(server);
+
+    const client = new Client({ name: "trace-id", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    let payload: Record<string, unknown>;
+    try {
+      const call = await client.callTool({
+        name: "erp_order_search",
+        arguments: { start_date: "2026-11-01", end_date: "2026-11-22" },
+      });
+      payload = JSON.parse(textOf(call)) as Record<string, unknown>;
+    } finally {
+      await client.close();
+    }
+
+    expect(payload["status"]).toBe("succeeded");
+    const traceId = payload["trace_id"];
+    expect(typeof traceId).toBe("string");
+
+    const events = await auditorOf(demo).findByTrace(traceId as string);
+    expect(events.length).toBeGreaterThan(0);
+    expect(events[0]?.capabilityId).toBe("erp.order.search");
+    // 只读操作只有一条 outcome
+    expect(events.map((event) => event.phase)).toEqual(["outcome"]);
+  });
+
+  it("写操作返回的 trace_id 对得上 attempt 与 outcome 两条审计", async () => {
+    const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
+    const server = await startMcpServer({
+      app: demo,
+      config: { gatewaySecret: SECRET, orgId: "org-demo", host: "127.0.0.1", port: 0 },
+    });
+    running.push(server);
+
+    const client = new Client({ name: "trace-id", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      requestInit: { headers: attribution() },
+    });
+    await client.connect(transport);
+
+    let payload: Record<string, unknown>;
+    try {
+      const call = await client.callTool({
+        name: "crm_customer_update_note",
+        arguments: {
+          customer_id: "C-1001",
+          note: "跟进",
+          expected_version: 3,
+          idempotency_key: "trace-two-1",
+        },
+      });
+      payload = JSON.parse(textOf(call)) as Record<string, unknown>;
+    } finally {
+      await client.close();
+    }
+
+    expect(payload["status"]).toBe("succeeded");
+    const events = await auditorOf(demo).findByTrace(payload["trace_id"] as string);
+    expect(events.map((event) => event.phase)).toEqual(["attempt", "outcome"]);
   });
 });

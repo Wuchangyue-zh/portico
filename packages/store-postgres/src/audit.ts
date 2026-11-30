@@ -6,7 +6,7 @@
  *   - 表上只有 INSERT/SELECT 权限，UPDATE 被触发器挡住（设计 §4）；
  *   - 时间字段存 `timestamptz`，读出时统一转成 RFC 3339 UTC 字符串（D-16）。
  */
-import { AuditEvent } from "@portico/runtime";
+import { AuditEvent, newAuditEventId } from "@portico/runtime";
 import type { AuditQuery, AuditRecordInput, AuditSink } from "@portico/runtime";
 
 import type { StorePool } from "./pool.ts";
@@ -65,6 +65,14 @@ const SELECT_COLUMNS = `event_id, occurred_at, org_id, actor_id, capability_id,
   result_status, latency_ms, retention_until`;
 
 export class PostgresAuditSink implements AuditSink {
+  /**
+   * 审计事件 ID。`event_id` 是主键，必须真的唯一——旧写法只有约 4 个 base36
+   * 随机字符，同一毫秒内会撞（§15 第 1 条 / S-8）。
+   */
+  static newEventId(): string {
+    return newAuditEventId();
+  }
+
   readonly #pool: StorePool;
 
   constructor(pool: StorePool) {
@@ -73,7 +81,7 @@ export class PostgresAuditSink implements AuditSink {
 
   async record(input: AuditRecordInput): Promise<AuditEvent> {
     const occurredAt = input.occurredAt ?? new Date();
-    const eventId = `evt_${cryptoRandomHex(12)}`;
+    const eventId = PostgresAuditSink.newEventId();
 
     const result = await this.#pool.query<AuditRow>(
       `INSERT INTO audit_events (
@@ -149,10 +157,4 @@ export class PostgresAuditSink implements AuditSink {
   }
 }
 
-/** 与 audit.ts 里内存实现同构的 ID 生成：不必用随机数生成器的强随机。 */
-function cryptoRandomHex(length: number): string {
-  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 2 + length)}`.slice(
-    0,
-    length,
-  );
-}
+
