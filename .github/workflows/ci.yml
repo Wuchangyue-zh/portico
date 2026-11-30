@@ -4,9 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-  # 黄金向量默认不重跑：tag 的内容永远不变，每次 push 都重跑等于重复验证一个
-  # 常量。但有三种情况会重跑——手动触发，或者改动涉及 tools/golden/** 与
-  # 本工作流文件本身（那时期望值或生成脚本可能变了）。见 tools/golden/README.md。
+  # 黄金向量有自己的 workflow（golden-vectors.yml）：GitHub 的 paths 过滤只能在
+  # workflow 级用，放在这里会把整个 CI 的触发范围缩窄。
   workflow_dispatch:
 
 permissions:
@@ -24,6 +23,26 @@ jobs:
       matrix:
         # 24.18.0 是 package.json engines 的下限，26 是 .nvmrc 指定的 Active LTS。
         node: ["24.18.0", "26.13.1"]
+    # 持久化测试必须真的跑在 Postgres 上（持久化设计 §8 / §12 第 2 条）。
+    # 版本与服务端对齐（本地 18.4）。
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: portico
+          POSTGRES_PASSWORD: portico
+          POSTGRES_DB: portico
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U portico"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PORTICO_TEST_DATABASE_URL: postgresql://portico:portico@127.0.0.1:5432/portico
+      # 缺连接串时判失败，不允许静默跳过
+      PORTICO_REQUIRE_DB_TESTS: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -59,42 +78,18 @@ jobs:
 
       # 可运行证据：把 P01/P02/P04/P06 的结论打印成人能看懂的形式。
       # 它不产生新断言，但会走一遍完整的网关链路，能抓到"测试没覆盖到的接缝"。
+      # 这里用内存落点：demo 是给人看的，不必写库。
       - name: Demo
         run: pnpm demo
 
-  # 从 tag 重算黄金向量，与仓库里的 expected.json 做 diff，证明"期望值确实
-  # 来自那个 tag 上的 Python 原文"。触发条件是下面三条之一：
-  #   - 手动触发（workflow_dispatch）
-  #   - push 到 main 且改动涉及 tools/golden/** 或本工作流文件
-  #   - pull_request 且改动涉及同样这两处
-  # 用 if 而不是 on.push.paths：on.paths 会把**整个** CI 的触发范围缩窄到那几个
-  # 路径，那样一次普通的代码改动就不会跑 typecheck/test 了。
-  golden-vectors:
-    name: Golden vectors @ poc-python-final
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (contains(github.event.head_commit.modified, 'tools/golden/') || contains(github.event.head_commit.modified, '.github/workflows/ci.yml') || contains(github.event.head_commit.added, 'tools/golden/'))) ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.changed_files_list, 'tools/golden/'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
+      # 持久化冒烟：先迁移，再用 Postgres 落点跑同一套 MCP 冒烟，
+      # 最后从 audit_events 里按 trace 查到这次调用（持久化设计 §11 第 4 条）。
+      - name: Migrate (postgres)
+        run: pnpm db:migrate
+        env:
+          PORTICO_DATABASE_URL: postgresql://portico:portico@127.0.0.1:5432/portico
 
-      # 参考实现已不在工作区里，从附注 tag 检出到独立目录
-      - uses: actions/checkout@v4
-        with:
-          ref: poc-python-final
-          path: poc-final
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Recompute golden vectors from the tag
-        run: >-
-          python tools/golden/generate.py
-          --mock-erp poc-final/poc/src/portico_poc/adapters/mock_erp.py
-          > /tmp/recomputed.json
-
-      - name: Diff against the committed expectations
-        run: diff -u tools/golden/expected.json /tmp/recomputed.json
+      - name: Smoke (MCP + Postgres audit)
+        run: pnpm smoke:mcp:pg
+        env:
+          PORTICO_DATABASE_URL: postgresql://portico:portico@127.0.0.1:5432/portico

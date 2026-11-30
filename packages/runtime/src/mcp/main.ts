@@ -67,6 +67,11 @@ export interface MainOptions {
   readonly log?: (message: string) => void;
   /** 覆盖端口（0 表示随机）。 */
   readonly port?: number;
+  /**
+   * 进程退出前要额外关掉的东西（例如数据库连接池）。
+   * 服务本身会先关，再调这个。
+   */
+  readonly closeExtra?: () => Promise<void>;
 }
 
 /**
@@ -108,14 +113,17 @@ export async function main(options: MainOptions): Promise<number> {
   // 收到信号后优雅关闭。Linux 上两个信号都可用；Windows 上只有 SIGINT 会送到，
   // SIGTERM 挂上去也无害（Node 在 Windows 上不会收到它）。
   const shutdown = (): void => {
-    void running.close().then(
-      () => {
-        process.exitCode = 0;
-      },
-      () => {
-        process.exitCode = 1;
-      },
-    );
+    void running
+      .close()
+      .then(() => options.closeExtra?.())
+      .then(
+        () => {
+          process.exitCode = 0;
+        },
+        () => {
+          process.exitCode = 1;
+        },
+      );
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

@@ -18,7 +18,8 @@
     "mcp:serve": "node scripts/mcp-server.ts",
     "smoke:mcp": "node scripts/smoke-mcp.ts",
     "mcp:forensics": "node scripts/mcp-forensics.ts",
-    "db:migrate": "node --env-file-if-exists=.env packages/store-postgres/src/cli-migrate.ts"
+    "db:migrate": "node --env-file-if-exists=.env packages/store-postgres/src/cli-migrate.ts",
+    "smoke:mcp:pg": "node --env-file-if-exists=.env scripts/smoke-mcp-pg.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
