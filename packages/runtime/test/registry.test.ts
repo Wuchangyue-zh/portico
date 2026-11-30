@@ -1,0 +1,103 @@
+/**
+ * 注册中心测试。
+ *
+ * test_registry_rejects_silent_overwrite 来自 poc/tests/test_contract.py，
+ * 第 2 步因依赖 runtime 推迟到这里，测试名保持不变。
+ * 其余是第 3 步新增的：注册时校验契约、注册时预编译 input_schema、版本排序。
+ */
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { CapabilityContract, InvalidContract, loadContract } from "@portico/contract";
+
+import { CapabilityRegistry } from "../src/index.ts";
+import { EXAMPLES, actorFor, makeDirectory, makeIdp } from "./fixtures.ts";
+
+function publishedErp(): CapabilityContract {
+  return loadContract(join(EXAMPLES, "erp.order.search.json")).withStatus("published");
+}
+
+describe("test_contract.py", () => {
+  it("test_registry_rejects_silent_overwrite", () => {
+    // 同一 id+version 不能覆盖注册——改契约必须升版本，否则正在调用的 Agent 会突然换语义。
+    const registry = new CapabilityRegistry();
+    const contract = loadContract(join(EXAMPLES, "erp.order.search.json"));
+    registry.register(contract);
+
+    expect(() => {
+      registry.register(contract);
+    }).toThrow(InvalidContract);
+  });
+});
+
+describe("registry 的注册期检查", () => {
+  it("注册时校验契约：非法声明在注册这一刻就被拒", () => {
+    // 与 registry.py 一致：register 先跑 validate_contract，而不是信任调用方"已经校验过"。
+    const raw = loadContract(join(EXAMPLES, "erp.order.search.json")).raw;
+    const broken = new CapabilityContract({ ...raw, risk_level: "read_only", side_effect: "idempotent_write" });
+    const registry = new CapabilityRegistry();
+
+    expect(() => {
+      registry.register(broken);
+    }).toThrow(InvalidContract);
+  });
+
+  it("注册时预编译 input_schema：编译失败转成 InvalidContract", () => {
+    // input_schema 里写了一个非法 JSON Schema 类型。契约 schema 对这一层只做浅约束，
+    // 因此必须靠注册期的 Ajv 编译把它挡下来，不能等到第一次调用才炸。
+    const raw = loadContract(join(EXAMPLES, "erp.order.search.json")).raw;
+    const broken = new CapabilityContract({
+      ...raw,
+      status: "published",
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: [],
+        properties: { region: { type: "nonsense" } },
+      },
+    });
+    const registry = new CapabilityRegistry();
+
+    expect(() => {
+      registry.register(broken);
+    }).toThrow(InvalidContract);
+  });
+
+  it("latest 按版本元组取最高版本，不按字符串", () => {
+    // "1.10.0" 在字符串序里小于 "1.2.0"，按字符串取 latest 会退回旧版本。
+    const registry = new CapabilityRegistry();
+    const base = publishedErp();
+    const older = new CapabilityContract({ ...base.raw, version: "1.2.0" });
+    const newer = new CapabilityContract({ ...base.raw, version: "1.10.0" });
+    registry.register(older);
+    registry.register(newer);
+
+    expect(registry.latest("erp.order.search")?.version).toBe("1.10.0");
+    expect(registry.versions("erp.order.search").map((contract) => contract.version)).toEqual([
+      "1.10.0",
+      "1.2.0",
+    ]);
+  });
+
+  it("get 按 id+version 精确取，取不到返回 null", () => {
+    const registry = new CapabilityRegistry();
+    registry.register(publishedErp());
+
+    expect(registry.get("erp.order.search", "1.2.0")?.version).toBe("1.2.0");
+    expect(registry.get("erp.order.search", "9.9.9")).toBeNull();
+  });
+
+  it("registerAll 的 publish 会把 draft 提升为 published（否则发现接口看不见）", () => {
+    const directory = makeDirectory();
+    const idp = makeIdp(directory);
+    const registry = new CapabilityRegistry();
+    registry.registerAll([loadContract(join(EXAMPLES, "erp.order.search.json"))], {
+      publish: true,
+    });
+
+    const visible = registry.discover(actorFor(idp, "U-1001"));
+
+    expect(visible.map((summary) => summary.capability_id)).toEqual(["erp.order.search"]);
+  });
+});

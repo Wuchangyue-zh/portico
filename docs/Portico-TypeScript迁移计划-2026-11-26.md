@@ -1,6 +1,6 @@
 # Portico TypeScript 迁移计划
 
-> 日期：2026-11-26 · 状态：**进行中**（第 0–2 步已完成，第 3 步待评审后开工；进度见 §11）
+> 日期：2026-11-26 · 状态：**进行中**（第 0–3 步已完成，第 4 步待开工；进度见 §11）
 > 决策：Portico 自身改用 TypeScript（Node.js），许可证为 Apache-2.0（见 [规划修订 V1.2](Portico-规划修订-V1.2-2026-11-26.md) §13）
 > 范围：把 `poc/`（Python）**等价移植**到 TypeScript。迁移期间**不加新功能**。
 > 工期均为估算。
@@ -151,6 +151,8 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 2026-11-27 | 第 3 步计划调整 | mock ERP/CRM 适配器提前到第 3 步完整移植（第 2 批测试依赖它们）；为避免包之间循环依赖，依赖 mock 的集成测试放在 `examples/mock-legacy/test`，纯单元测试留在 runtime |
 | 2026-11-27 | 第 2 轮阻断项修复（B2-1 / B2-2） | ✅ **实测**：修复前 22 个负例里有 **13 个**的 path 列表与 Python 不一致（评审推断 12 个，量级属实，差 1 个）；原因是 Ajv 每个 `if/then` 失败都多报一条 `<root>` 的 `if` 错误。改为过滤 `keyword === "if"`、逐段排序（数字段按数值、其余按码点、前缀短者在前）、JSON Pointer 反转义之后，22/22 完全一致（含顺序）。`toJSON` 改名 `toDict`，并加一条回归测试断言类上不存在 `toJSON` |
 | 2026-11-27 | 第 2 轮其它评审意见 | ✅ `requiresDataScope` 缺失/非布尔改为抛错；`resultVisibility` 已暴露却缺失时抛错、`versionTuple` 非三段数字抛错；validateInput 用独立 Ajv 实例（`allErrors:false`）并带 `cause`；D-08 加 `Object.isFrozen` 短路与两条测试；`noPropertyAccessFromIndexSignature` 开启；修正测试名格式注释。第 2 批用例数确认为 32 项（p01 4 + p02 5 + p04 10 + p06 5 + write_semantics 8） |
+| 2026-11-27 | 第 3 步：runtime 与 mock 适配器 | ✅ errors（只重导出，不重新定义）、identity、policy、registry、gateway、adapter 已移植；第 2 批 32 项 + 推迟的 `test_registry_rejects_silent_overwrite` 共 33 项与 pytest 逐一同名，按依赖关系拆在 `packages/runtime/test`（10 项）与 `examples/mock-legacy/test`（23 项）。新增测试：跨包 `instanceof`、D-02 超时中止、注册期契约校验与 input_schema 预编译、策略单元断言。mock ERP/CRM 与翻页游标完整移植；同一把 `cursor_key` 下 TS 与 Python 生成的游标**逐字节一致**（含绑定摘要与签名），翻页往返与一次性取全结果相同 |
+| 2026-11-27 | 适配器 `execute` 的返回形态 | 允许同步返回值或 Promise：Python 版适配器都是同步的，等价移植不该为了网关的超时机制把每个适配器改成 `async`。代价与 Python 相同——同步适配器会阻塞事件循环，网关无法抢占；慢适配器应实现为 `async` 并响应 `ctx.signal`（D-02） |
 | 2026-11-27 | 待办（第 6 步前） | 删除 poc/ 前，把 tag `poc-python-final` push 到远程（目前只在本地），建议改为附注 tag |
 | 2026-11-27 | 待办（M4） | 契约 schema 的默认路径依赖仓库目录结构；若发布到 npm，需把 specs 打进包内，或改为显式配置 |
 | 2026-11-26 | ESLint `dot-notation` | 开启 `allowIndexSignaturePropertyAccess`，契约原始字段可写成 `raw["capability_id"]`，便于与 Python 对照；已确认只放宽索引签名的访问 |
