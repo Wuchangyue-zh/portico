@@ -8,7 +8,7 @@
  */
 import { Forbidden, LocalGateway } from "@portico/runtime";
 import { makeDirectory, makeIdp, makeRegistry } from "@portico/runtime/test-support";
-import { AdapterRegistry, Auditor, IdentityProvider } from "@portico/runtime";
+import { AdapterRegistry, Auditor, IdentityProvider, memoryEvents } from "@portico/runtime";
 import { MockCrmAdapter, MockErpAdapter } from "@portico/mock-legacy";
 
 const RANGE = { start_date: "2026-11-01", end_date: "2026-11-22" };
@@ -165,10 +165,11 @@ async function main(): Promise<void> {
   );
 
   line("审计");
+  const events = memoryEvents(gateway.auditor);
   console.log(
-    `  事件总数 ${String(gateway.auditor.events.length)}，其中拒绝 ${String(gateway.auditor.denials().length)} 条`,
+    `  事件总数 ${String(events.length)}，其中拒绝 ${String(events.filter((e) => e.decision === "deny").length)} 条`,
   );
-  for (const event of gateway.auditor.denials().slice(0, 3)) {
+  for (const event of events.filter((e) => e.decision === "deny").slice(0, 3)) {
     console.log(
       `    deny  actor=${event.actorId}  cap=${event.capabilityId}  reason=${event.reason.slice(0, 28)}`,
     );

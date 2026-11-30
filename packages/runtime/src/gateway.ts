@@ -16,85 +16,28 @@ import { validateInput } from "@portico/contract";
 
 import type { Adapter, AdapterRegistry } from "./adapter.ts";
 import { ExecutionContext as Context } from "./adapter.ts";
+import type { AuditDecision, AuditResultStatus, AuditSink } from "./audit.ts";
+import { MemoryAuditSink, retentionDeadline } from "./audit.ts";
 import { Forbidden, PorticoError, UpstreamUnavailable, ValidationError } from "./errors.ts";
 import type { Actor } from "./identity.ts";
 import { isValidIdempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH } from "./idempotency.ts";
+import type { IdempotencyStore } from "./idempotency-store.ts";
+import { MemoryIdempotencyStore } from "./idempotency-store.ts";
 import { authorize } from "./policy.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { CapabilityRegistry } from "./registry.ts";
+
+// 审计与幂等的类型定义在各自的模块里；这里重新导出，调用方不必改导入路径。
+export type { AuditSink } from "./audit.ts";
+export { AuditEvent, Auditor, MemoryAuditSink } from "./audit.ts";
+export type { IdempotencyStore } from "./idempotency-store.ts";
+export { MemoryIdempotencyStore } from "./idempotency-store.ts";
 
 // 未授权与不存在返回完全相同的信息：否则攻击者可以用"报错不同"来枚举能力目录
 const HIDDEN_MESSAGE = "能力不存在或无权访问";
 
 function hexId(length: number): string {
   return randomUUID().replaceAll("-", "").slice(0, length);
-}
-
-/** 审计事件。字段集合对齐文档 07.7，但只记录摘要，不落原始业务数据。 */
-export class AuditEvent {
-  readonly eventId: string;
-  readonly occurredAt: string;
-  readonly orgId: string;
-  readonly actorId: string;
-  readonly capabilityId: string;
-  readonly operation: string;
-  readonly resourceId: string | null;
-  readonly decision: string;
-  readonly reason: string;
-  readonly traceId: string;
-  readonly resultStatus: string;
-  readonly latencyMs: number;
-
-  constructor(init: {
-    readonly eventId: string;
-    readonly occurredAt: string;
-    readonly orgId: string;
-    readonly actorId: string;
-    readonly capabilityId: string;
-    readonly operation: string;
-    readonly resourceId: string | null;
-    readonly decision: string;
-    readonly reason: string;
-    readonly traceId: string;
-    readonly resultStatus: string;
-    readonly latencyMs?: number;
-  }) {
-    this.eventId = init.eventId;
-    this.occurredAt = init.occurredAt;
-    this.orgId = init.orgId;
-    this.actorId = init.actorId;
-    this.capabilityId = init.capabilityId;
-    this.operation = init.operation;
-    this.resourceId = init.resourceId;
-    this.decision = init.decision;
-    this.reason = init.reason;
-    this.traceId = init.traceId;
-    this.resultStatus = init.resultStatus;
-    this.latencyMs = init.latencyMs ?? 0;
-  }
-}
-
-type AuditDraft = Omit<AuditEvent, "eventId" | "occurredAt" | "latencyMs"> & {
-  readonly latencyMs?: number;
-};
-
-/** 内存审计。真实实现要落到不可篡改的存储，且与业务库分离。 */
-export class Auditor {
-  readonly events: AuditEvent[] = [];
-
-  record(draft: AuditDraft): AuditEvent {
-    const event = new AuditEvent({
-      ...draft,
-      eventId: `evt_${hexId(12)}`,
-      occurredAt: new Date().toISOString(),
-    });
-    this.events.push(event);
-    return event;
-  }
-
-  denials(): AuditEvent[] {
-    return this.events.filter((event) => event.decision === "deny");
-  }
 }
 
 export class InvocationResult {
@@ -141,16 +84,27 @@ export interface GatewayPort {
   ): Promise<InvocationResult>;
 }
 
-/** 进程内实现，用于在没有 Obot 的情况下把鉴权链跑通并留证。 */
+/**
+ * 进程内实现，用于在没有 Obot 的情况下把鉴权链跑通并留证。
+ *
+ * 只依赖 `AuditSink` 与 `IdempotencyStore` 两个接口：换 Postgres 实现不用改这里。
+ */
 export class LocalGateway implements GatewayPort {
-  readonly auditor: Auditor;
+  readonly auditor: AuditSink;
+  readonly idempotencyStore: IdempotencyStore;
   readonly #registry: CapabilityRegistry;
   readonly #adapters: AdapterRegistry;
 
-  constructor(registry: CapabilityRegistry, adapters: AdapterRegistry, auditor?: Auditor) {
+  constructor(
+    registry: CapabilityRegistry,
+    adapters: AdapterRegistry,
+    auditor: AuditSink = new MemoryAuditSink(),
+    idempotencyStore: IdempotencyStore = new MemoryIdempotencyStore(),
+  ) {
     this.#registry = registry;
     this.#adapters = adapters;
-    this.auditor = auditor ?? new Auditor();
+    this.auditor = auditor;
+    this.idempotencyStore = idempotencyStore;
   }
 
   // ---- 发现 ----
@@ -169,8 +123,8 @@ export class LocalGateway implements GatewayPort {
     const started = performance.now();
     const idempotencyKey = options.idempotencyKey ?? null;
 
-    const contract = this.#resolve(actor, capabilityId, options.version, traceId);
-    const decision = this.#authorizeOrDeny(actor, contract, params, traceId, started);
+    const contract = await this.#resolve(actor, capabilityId, options.version, traceId);
+    const decision = await this.#authorizeOrDeny(actor, contract, params, traceId, started);
 
     // 先鉴权再校验入参：反过来会把 schema 细节泄露给无权限的调用方
     validateInput(contract, params);
@@ -215,7 +169,8 @@ export class LocalGateway implements GatewayPort {
       adapter = this.#adapters.get(contract.adapterRef);
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
-      this.#audit(actor, contract, params, "deny", reason, traceId, "error", started);
+      // 适配器缺失属于"执行端配置错误"，审计里按失败记（不是拒绝）
+      await this.#audit(actor, contract, params, "deny", reason, traceId, "failed", started);
       throw new UpstreamUnavailable(reason, { cause });
     }
 
@@ -225,12 +180,12 @@ export class LocalGateway implements GatewayPort {
     } catch (error) {
       // 业务拒绝也要留痕：审计的价值一半在于记录"谁被拒了、为什么"
       if (error instanceof PorticoError) {
-        this.#audit(actor, contract, params, "allow", error.code, traceId, "failed", started);
+        await this.#audit(actor, contract, params, "allow", error.code, traceId, "failed", started);
       }
       throw error;
     }
 
-    this.#audit(actor, contract, params, "allow", "ok", traceId, "succeeded", started);
+    await this.#audit(actor, contract, params, "allow", "ok", traceId, "succeeded", started);
 
     return new InvocationResult({
       invocationId: `inv_${hexId(12)}`,
@@ -244,12 +199,12 @@ export class LocalGateway implements GatewayPort {
 
   // ---- 内部 ----
 
-  #resolve(
+  async #resolve(
     actor: Actor,
     capabilityId: string,
     version: string | undefined,
     traceId: string,
-  ): CapabilityContract {
+  ): Promise<CapabilityContract> {
     const contract =
       version !== undefined
         ? this.#registry.get(capabilityId, version)
@@ -257,11 +212,12 @@ export class LocalGateway implements GatewayPort {
 
     // 不存在 / 未发布 / 无权限，一律同一个响应，且都要审计
     if (contract === null || !this.#registry.canDiscover(actor, contract)) {
-      this.auditor.record({
+      await this.auditor.record({
         orgId: actor.orgId,
         actorId: actor.subjectId,
         capabilityId,
         operation: "invoke",
+        phase: "outcome",
         resourceId: null,
         decision: "deny",
         reason: "capability_unavailable",
@@ -274,18 +230,27 @@ export class LocalGateway implements GatewayPort {
     return contract;
   }
 
-  #authorizeOrDeny(
+  async #authorizeOrDeny(
     actor: Actor,
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
     traceId: string,
     started: number,
-  ): PolicyDecision {
+  ): Promise<PolicyDecision> {
     const decision = authorize(actor, contract, params);
     if (decision.allowed) {
       return decision;
     }
-    this.#audit(actor, contract, params, "deny", decision.reason, traceId, "rejected", started);
+    await this.#audit(
+      actor,
+      contract,
+      params,
+      "deny",
+      decision.reason,
+      traceId,
+      "rejected",
+      started,
+    );
     throw new Forbidden(decision.reason);
   }
 
@@ -344,27 +309,33 @@ export class LocalGateway implements GatewayPort {
     }
   }
 
-  #audit(
+  async #audit(
     actor: Actor,
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
-    decision: string,
+    decision: AuditDecision,
     reason: string,
     traceId: string,
-    resultStatus: string,
+    resultStatus: AuditResultStatus,
     started: number | null,
-  ): void {
-    this.auditor.record({
+    phase: "attempt" | "outcome" = "outcome",
+  ): Promise<void> {
+    const now = new Date();
+    await this.auditor.record({
       orgId: actor.orgId,
       actorId: actor.subjectId,
       capabilityId: contract.capabilityId,
+      capabilityVersion: contract.version,
       operation: "invoke",
+      phase,
       resourceId: resourceIdOf(params),
       decision,
       reason,
       traceId,
       resultStatus,
       latencyMs: started === null ? 0 : Math.trunc(performance.now() - started),
+      occurredAt: now,
+      retentionUntil: retentionDeadline(contract.raw["audit_policy"] === undefined ? null : (contract.raw["audit_policy"] as Record<string, unknown>)["retention_days"], now),
     });
   }
 }

@@ -20,6 +20,7 @@ import {
   Forbidden,
   IdentityProvider,
   LocalGateway,
+  memoryEvents,
 } from "@portico/runtime";
 
 import { MockErpAdapter } from "../src/erp.ts";
@@ -81,7 +82,7 @@ describe("test_p06_bypass_and_enumeration.py", () => {
       }),
     ).rejects.toBeInstanceOf(Forbidden);
 
-    const denials = gateway.auditor.denials();
+    const denials = memoryEvents(gateway.auditor).filter((e) => e.decision === "deny");
     const last = denials[denials.length - 1];
 
     expect(denials.length).toBeGreaterThan(0); // 越权尝试未被记录，出事后无法追溯
