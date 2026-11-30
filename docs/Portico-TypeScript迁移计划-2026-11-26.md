@@ -1,6 +1,6 @@
 # Portico TypeScript 迁移计划
 
-> 日期：2026-11-26 · 状态：**进行中**（第 0–5 步已完成并通过本地校验，**已移植 97/97**；第 5 轮评审有条件通过，正在修复，之后进入第 6 步验收；进度见 §11）
+> 日期：2026-11-26 · 状态：**进行中**（第 0–5 步完成，**已移植 97/97**；第 5 轮评审的前置条件已修复并推送到 GitHub，CI 全绿；第 6 轮复核后进入第 6 步验收；进度见 §11）
 > 决策：Portico 自身改用 TypeScript（Node.js），许可证为 Apache-2.0（见 [规划修订 V1.2](Portico-规划修订-V1.2-2026-11-26.md) §13）
 > 范围：把 `poc/`（Python）**等价移植**到 TypeScript。迁移期间**不加新功能**。
 > 工期均为估算。
@@ -114,6 +114,7 @@ poc/                      Python 参考实现（迁移完成后删除）
 | D-32 | HTTP 层三项收紧：请求体上限 1MB（400）；任意层级出现 `__proto__` 键（400）；非 `/mcp` 路径（404）。Python 都没有 | `__proto__` 在 SDK 的 zod 解析中会被丢掉或替换原型，只能在原始报文层拦截 | `mcp_http` |
 | D-33（已知等价缺口） | initialize、tools/list 和 GET SSE 不校验网关密钥；tools/list 也不按调用人过滤。与 Python 相同 | 等价移植。**本轮在 HTTP 层先对所有请求校验网关密钥**（不改变 tools/list 的过滤语义）；按调用人过滤排进 V1.2 | HTTP 层测试 |
 | D-34 | 幂等键格式由网关强制：长度 1–128，字符集 `[A-Za-z0-9._:-]`；注入的 schema 加上同样的约束；契约若声明 `idempotency_key` 字段则注册失败 | 幂等键由模型填写，必须有上限和字符集限制；与持久化设计的 `length BETWEEN 1 AND 200` 相容 | 待补 |
+| D-35 | `list_capabilities` 收到多余参数时返回 VALIDATION_ERROR（Python 静默忽略）；`PORTICO_PORT` 只接受 1–65535 的十进制整数，`0`、`0x1f90`、`1e3`、空串都拒绝（测试用的随机端口走 `startMcpServer({port:0})` 参数，不受影响）；共享测试夹具并入 `@portico/runtime/test-support` 子路径导出，删除独立的 test-fixtures 包，以消除 workspace 循环依赖（`src/` 自身不引用该子路径） | 与 schema 自洽、fail-closed；pnpm 对 peer 形态仍报循环依赖 | `mcp_config.test.ts`；`pnpm install` 无 cyclic 告警 |
 
 ## 7. 测试移植清单（共 97 项）
 
@@ -194,6 +195,8 @@ poc/                      Python 参考实现（迁移完成后删除）
 | 2026-11-30 | 持久化设计待拍板事项（用户授权 Quick 决定） | 第 10 节 1–4 项全部按建议接受：幂等由网关统一处理；只读操作审计 fail-closed；写操作记 attempt + outcome 两条审计；幂等记录保留 24 小时 |
 | 2026-11-30 | 第 5 轮评审 | **有条件通过**。核心信任链成立：密钥 sha256 后常数时间比较、rawHeaders 层拒绝重复头、`__proto__` 拒绝、组策略用 Map、`customer_owner` 只取本人、所有工具调用都经 GatewayPort。实测：CSV 41 组中 38 组与 `csv.reader` 一致，其余 3 组是引号外 CR/LF（D-29）；`pythonStrip` 枚举全部码点，与 `str.isspace()` 零差异；两条黄金向量由 Python 重算一致。**阻断项 B5-1**：`http.ts` 中 `new URL()` 在 try 之外，`void handleRequest()` 没有 catch，`GET //[` 这类请求目标会导致未处理的 rejection，进程退出（推断，须复现）。**测试空转**：D-11/D-28 reject 分支（`LateRejectAdapter` 用非阻塞计时器，新分支根本没执行）、码点排序（向量只含 BMP 字符，分不出两种排序）、D-21 format 用例（传的是合法日期）、只读 schema 用例（自己和自己比）。**未关闭**：预备要求 ⑩（`authenticate` 运行时类型判断、`sub` 须为 string）；D-26 只在读环境变量时检查，构造函数不检查；D-27 中 `PORTICO_HOST=""` 会绑到所有地址。与 Claude Code 汇报不一致的 7 处见评审报告 §2 |
 | 2026-11-30 | 第 6 步前置条件（第 5 轮） | ① B5-1：先复现，再修（URL 解析失败返回 400；handler 兜底 catch；close 的 rejection 接 catch），并补回归测试；② D-11/D-28 测试改为"同步忙等后 throw"，用反向探针证明删掉复核分支后测试失败；③ 增补平面字符（U+1F600）与 U+FF5E 的区域黄金向量，由 Python 生成，用反向探针证明改回默认 `sort()` 后测试失败；④ D-26/D-27：长度检查同时放进构造函数，拒绝全空白密钥；HOST/PORT 为空串时按非法处理；端口须为 `^\d+$` 且在 1–65535 之间；补测试；⑤ D-21：用真实 MCP 客户端经 HTTP 发送 `extra:1`、`page_size:"30"`、非法日期，验证到达网关时都未被改写；补 `"\u005f_proto__"` 用例；`runTool` 入口把参数拷到 null 原型对象上，并断言原型；`gateway.ts` 在 effectiveParams 为空时改为拷贝；修正两条空转用例；⑥ 关闭 ⑩；⑦ D-34；⑧ D-33：HTTP 层先校验网关密钥；⑨ CI 的 job 加 `timeout-minutes`，spawn 测试加超时和 kill；⑩ 处理 test-fixtures 的循环依赖，修正 `server.ts:282`、`main.ts:100` 的注释，`erp.ts:106` 补换行，`policy.ts` 注释；⑪ MCP 层的拒绝与错误补结构化日志（不含头值和密钥）。**已知缺口②的范围扩大**：MCP 层的认证失败、重复头、请求体被拒都不审计，留待持久化时一并处理，届时翻转 malformed 用例的"审计条数不变"断言。**SDK 风险**：底层 `Server` 在 SDK 中已标为 deprecated，升级 v2 前须重新评估 D-21 |
+| 2026-11-30 | 第 5 轮前置条件修复 | ✅ 提交 `2e5944f`（docs）、`1cfdff8`（32 个文件）。**B5-1 已实际复现**：`GET //[` 让进程以退出码 1 崩溃（`ERR_INVALID_URL`）；修复后返回 400，进程存活，并有回归测试。② ③ 用反向探针验证：删掉 reject 复核分支、把排序改回默认 `sort()`，对应测试都会失败。⑤ 经真实 MCP 客户端加 HTTP 实测：多余键、字符串数字原样到达网关，被 Ajv 拒绝；非法日期穿过网关，由适配器的业务校验拒绝；网关收到的 params 是 null 原型。⑧ 所有 `/mcp` 请求先校验网关密钥，失败 401。⑩ 见 D-35。**门禁**：typecheck、lint 通过；`pnpm test` 335 项（contract 107、runtime 113、mock-legacy 115）；smoke:node、smoke:mcp、demo 通过；Python 97/97 |
+| 2026-11-30 | **首次推送到 GitHub** | `Wuchangyue-zh/portico`：main `dcbef14..1cfdff8`；附注 tag `poc-python-final`（→ `653dc86`）已推送。推送前安全检查：`.env` 被 `.gitignore` 命中，从未进入任何提交；全部历史 378 个 blob 按 7 类凭据模式扫描，唯一命中是 `.env.example` 里的占位符。CI [run 46401535352](https://github.com/Wuchangyue-zh/portico/actions/runs/46401535352)：Node 24.18.0、26.13.1 两个 TS job 和 Python job 全绿，首次推送即通过。Quick 决定：Claude Code 列出的 8 处拿不准的地方全部接受，其中第 6 处补日志、smoke 加整体超时、`.env.example` 去掉内网地址，放进下一批小修 |
 | 2026-11-27 | 待办（第 6 步前） | 删除 poc/ 前，把 tag `poc-python-final` push 到远程（目前只在本地），建议改为附注 tag |
 | 2026-11-27 | 待办（M4） | 契约 schema 的默认路径依赖仓库目录结构；若发布到 npm，需把 specs 打进包内，或改为显式配置 |
 | 2026-11-26 | ESLint `dot-notation` | 开启 `allowIndexSignaturePropertyAccess`，契约原始字段可写成 `raw["capability_id"]`，便于与 Python 对照；已确认只放宽索引签名的访问 |
