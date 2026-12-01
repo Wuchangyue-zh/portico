@@ -69,12 +69,19 @@ importers:
 
   packages/im-bot:
     dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.2
+        version: 1.32.2(zod@4.6.7)
       '@portico/runtime':
         specifier: workspace:*
         version: link:../runtime
       jose:
         specifier: ^6.2.19
         version: 6.2.19
+    devDependencies:
+      '@portico/mock-legacy':
+        specifier: workspace:*
+        version: link:../../examples/mock-legacy
 
   packages/runtime:
     dependencies:
