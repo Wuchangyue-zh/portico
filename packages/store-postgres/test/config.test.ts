@@ -68,7 +68,7 @@ describe("preflight：连上库之后的检查", () => {
       schema: "portico",
       env: {},
       probeSuperuser: () => Promise.resolve(false),
-      probeTableOwner: () => Promise.resolve(false),
+      probeObjectOwner: () => Promise.resolve(false),
     });
 
     expect(result.version).toBe(LATEST);
@@ -90,7 +90,7 @@ describe("preflight：连上库之后的检查", () => {
       schema: "portico",
       env: {},
       probeSuperuser: () => Promise.resolve(true),
-      probeTableOwner: () => Promise.resolve(false),
+      probeObjectOwner: () => Promise.resolve(false),
     });
 
     expect(result.superuser).toBe(true);
@@ -154,48 +154,48 @@ describe("C-1 生产环境的超级用户检查与迁移版本无关", () => {
   });
 });
 
-describe("§16.5 S-7：表属主检查", () => {
-  it("生产环境且当前账号是任一表属主：拒绝启动", async () => {
+describe("§16.5 / M-5 S-7：对象属主检查", () => {
+  it("生产环境且当前账号是对象属主：拒绝启动", async () => {
     // 属主可以 ALTER TABLE … DISABLE TRIGGER，"只能追加"就形同虚设（§16.5）
     await expect(
       preflight(fakePool(LATEST), {
         schema: "portico",
         env: { PORTICO_ENV: "production" },
         probeSuperuser: () => Promise.resolve(false),
-        probeTableOwner: () => Promise.resolve(true),
+        probeObjectOwner: () => Promise.resolve(true),
       }),
     ).rejects.toThrow(/属主/);
   });
 
-  it("开发环境是表属主：只告警", async () => {
+  it("开发环境是对象属主：只告警", async () => {
     const result = await preflight(fakePool(LATEST), {
       schema: "portico",
       env: {},
       probeSuperuser: () => Promise.resolve(false),
-      probeTableOwner: () => Promise.resolve(true),
+      probeObjectOwner: () => Promise.resolve(true),
     });
 
     expect(result.warnings.join()).toContain("属主");
   });
 
-  it("既不是超级用户也不是表属主：没有任何告警", async () => {
+  it("既不是超级用户也不是对象属主：没有任何告警", async () => {
     const result = await preflight(fakePool(LATEST), {
       schema: "portico",
       env: { PORTICO_ENV: "production" },
       probeSuperuser: () => Promise.resolve(false),
-      probeTableOwner: () => Promise.resolve(false),
+      probeObjectOwner: () => Promise.resolve(false),
     });
 
     expect(result.warnings).toEqual([]);
   });
 
-  it("超级用户检查先于表属主检查（信息更明确的那条先报）", async () => {
+  it("超级用户检查先于属主检查（信息更明确的那条先报）", async () => {
     await expect(
       preflight(fakePool(LATEST), {
         schema: "portico",
         env: { PORTICO_ENV: "production" },
         probeSuperuser: () => Promise.resolve(true),
-        probeTableOwner: () => Promise.resolve(true),
+        probeObjectOwner: () => Promise.resolve(true),
       }),
     ).rejects.toThrow(/超级用户/);
   });
