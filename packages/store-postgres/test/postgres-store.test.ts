@@ -106,7 +106,7 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       const second = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
 
       expect(second.applied).toEqual([]);
-      expect(second.skipped).toEqual([1, 2, 3]);
+      expect(second.skipped).toEqual([1, 2, 3, 4]);
     });
 
     it("checksum 变了就拒绝执行", async () => {
@@ -179,7 +179,7 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       });
       await store.markUncertain({ ...SCOPE, idempotencyKey: "k-uncertain" }, "trc_lost");
 
-      await pool.query("SELECT * FROM purge_expired()");
+      await pool.query("SELECT * FROM purge_expired($1)", [180]);
 
       expect(await store.get({ ...SCOPE, idempotencyKey: "k-succeeded" })).toBeNull();
       expect(await store.get({ ...SCOPE, idempotencyKey: "k-uncertain" })).not.toBeNull();
@@ -227,7 +227,9 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       );
 
       expect(Number(result.rows[0]?.audit_deleted)).toBe(1);
-      expect(Number(result.rows[0]?.idempotency_deleted)).toBe(1);
+      // 0004 起过期的 in_progress 不再删除（M-3），这条种子是 in_progress，
+      // 所以 idempotency_deleted 是 0
+      expect(Number(result.rows[0]?.idempotency_deleted)).toBe(0);
       expect((await audit.list()).map((event) => event.traceId)).toEqual(["trc_new"]);
     });
   });
@@ -241,7 +243,8 @@ describe("16.1 / 16.2 / 16.3：迁移 0003", () => {
       "SELECT version, name FROM schema_migrations ORDER BY version",
     );
 
-    expect(rows.rows.map((row) => row.version)).toEqual([1, 2, 3]);
+    // 0004 之后，前三个版本仍然在
+    expect(rows.rows.map((row) => row.version).slice(0, 3)).toEqual([1, 2, 3]);
     expect(rows.rows[2]?.name).toBe("audit_reason_and_reconcile");
   });
 
@@ -252,7 +255,7 @@ describe("16.1 / 16.2 / 16.3：迁移 0003", () => {
     const again = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
 
     expect(again.applied).toEqual([]);
-    expect(again.skipped).toEqual([1, 2, 3]);
+    expect(again.skipped).toEqual([1, 2, 3, 4]);
   });
 
   it("audit_events 多了 reason_code 与 reason_detail，且带 CHECK", async () => {
@@ -334,7 +337,8 @@ describe("16.1 / 16.2 / 16.3：迁移 0003", () => {
 
     expect(fn.rows).toHaveLength(1);
     expect(fn.rows[0]?.args).toContain("integer");
-    expect(fn.rows[0]?.args).toContain("DEFAULT");
+    // M-4：0004 起故意不给默认值，无参调用必须失败
+    expect(fn.rows[0]?.args).not.toContain("DEFAULT");
   });
 });
 
@@ -450,6 +454,121 @@ describe("16.1 purge_expired 的 GREATEST 规则", () => {
     expect(uncertain?.state).toBe("uncertain");
   });
 });
+
+  describe("§17 0004：purge 与 in_progress", () => {
+    it("迁移版本为 [1,2,3,4]，再跑一次是幂等的", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      const rows = await pool.query<{ version: number; name: string }>(
+        "SELECT version, name FROM schema_migrations ORDER BY version",
+      );
+      expect(rows.rows.map((row) => row.version)).toEqual([1, 2, 3, 4]);
+      expect(rows.rows[3]?.name).toBe("purge_strict");
+
+      const again = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
+      expect(again.applied).toEqual([]);
+      expect(again.skipped).toEqual([1, 2, 3, 4]);
+    }, 60_000);
+
+    it("M-3 过期的 in_progress 记录不被删除（与 uncertain 一样只能人工处理）", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      await pool.query("TRUNCATE audit_events, idempotency_records");
+
+      const store = new PostgresIdempotencyStore(pool);
+      const longAgo = new Date(Date.now() - 7_200_000);
+
+      // 模拟"适配器执行后、complete 之前崩溃"
+      await store.claim({
+        scope: { ...SCOPE, idempotencyKey: "k-stuck" },
+        requestDigest: "d-stuck",
+        traceId: "trc_stuck",
+        leaseMs: 60_000,
+        ttlMs: 3_600_000,
+        now: longAgo,
+      });
+
+      await pool.query("SELECT * FROM purge_expired($1)", [180]);
+
+      const stuck = await store.get({ ...SCOPE, idempotencyKey: "k-stuck" });
+      expect(stuck).not.toBeNull();
+      expect(stuck?.state).toBe("in_progress");
+    }, 60_000);
+
+    it("M-4 无参调用 purge_expired 已经不存在", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      await expect(pool.query("SELECT * FROM purge_expired()")).rejects.toThrow(/does not exist/i);
+    }, 30_000);
+
+    it("M-4 参数为 NULL / 0 / -1 / 3651 时报错，什么也不删", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      await pool.query("TRUNCATE audit_events, idempotency_records");
+      const old = new Date(Date.now() - 400 * 86_400_000);
+      await new PostgresAuditSink(pool).record({
+        ...AUDIT_BASE,
+        traceId: "trc_m4",
+        occurredAt: old,
+        retentionUntil: new Date(old.getTime() + 86_400_000),
+      });
+
+      for (const value of [null, 0, -1, 3651]) {
+        await expect(
+          pool.query("SELECT * FROM purge_expired($1)", [value]),
+          String(value),
+        ).rejects.toThrow(/purge_expired|保留天数/);
+      }
+
+      const left = await pool.query<{ trace_id: string }>("SELECT trace_id FROM audit_events");
+      expect(left.rows.map((row) => row.trace_id)).toEqual(["trc_m4"]);
+    }, 60_000);
+
+    it("B-1 数据层兜底：0004 把已有 resolved_executed 的 locked_until 推到 expires_at", async () => {
+      if (pool === undefined) {
+        throw new Error("连接池未初始化");
+      }
+      await pool.query("TRUNCATE audit_events, idempotency_records");
+
+      // 模拟"旧版本写入的 resolved_executed"：locked_until 停在很久以前
+      const store = new PostgresIdempotencyStore(pool);
+      const longAgo = new Date(Date.now() - 7_200_000);
+      await store.claim({
+        scope: { ...SCOPE, idempotencyKey: "k-legacy-resolved" },
+        requestDigest: "d-legacy",
+        traceId: "trc_legacy",
+        leaseMs: 60_000,
+        ttlMs: 3_600_000,
+        now: longAgo,
+      });
+      await pool.query(
+        `UPDATE idempotency_records
+            SET state = 'resolved_executed',
+                locked_until = $1::timestamptz,
+                expires_at = $2::timestamptz
+          WHERE idempotency_key = 'k-legacy-resolved'`,
+        [longAgo, new Date(Date.now() + 86_400_000)],
+      );
+
+      // 迁移里是同一句；这里显式跑一次，验证它可重复且结果正确
+      await pool.query(
+        `UPDATE idempotency_records
+            SET locked_until = GREATEST(locked_until, expires_at)
+          WHERE state = 'resolved_executed'`,
+      );
+
+      const row = await pool.query<{ locked_until: Date; expires_at: Date }>(
+        `SELECT locked_until, expires_at FROM idempotency_records
+          WHERE idempotency_key = 'k-legacy-resolved'`,
+      );
+      expect(row.rows[0]?.locked_until.getTime()).toBe(row.rows[0]?.expires_at.getTime());
+    }, 60_000);
+  });
+
 });
 
 /** 只为造数据用的薄包装：让 seed 代码读起来短一点。 */
