@@ -35,6 +35,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".idempotency_records TO portico
 -- 运行时不能碰迁移记录
 REVOKE ALL ON :"schema".schema_migrations FROM portico_app;
 
+-- M-6（§17）：resolve 需要读、改、删幂等记录，并写 reconcile 审计。
+-- 只给 portico_maint：运行时（portico_app）不该有改幂等记录的权限。
+GRANT SELECT, UPDATE, DELETE ON :"schema".idempotency_records TO portico_maint;
+GRANT SELECT, INSERT ON :"schema".audit_events TO portico_maint;
+
 -- 清理：只给执行清理函数的权限。
 -- 0003 起签名带参数（默认保留天数），授权必须按新签名写，否则 GRANT 会失败。
 GRANT EXECUTE ON FUNCTION :"schema".purge_expired(integer) TO portico_maint;
