@@ -16,7 +16,7 @@ import type { AuditSink, IdempotencyStore } from "@portico/runtime";
 import { PostgresAuditSink } from "./audit.ts";
 import { PostgresIdempotencyStore } from "./idempotency.ts";
 import { MigrationChecksumError, currentVersion, latestVersion, migrate } from "./migrate.ts";
-import { StorePool, isSuperuser, poolMaxFromEnv, redactConnectionError } from "./pool.ts";
+import { StorePool, isSuperuser, isTableOwner, poolMaxFromEnv, redactConnectionError } from "./pool.ts";
 
 export type StoreEnv = Readonly<Record<string, string | undefined>>;
 
@@ -65,11 +65,15 @@ export interface PreflightOptions {
   readonly env: StoreEnv;
   /** 便于测试注入；默认如实查询 pg_roles。 */
   readonly probeSuperuser?: () => Promise<boolean>;
+  /** 便于测试注入；默认查询 pg_tables 里本 schema 的表属主。 */
+  readonly probeTableOwner?: () => Promise<boolean>;
 }
 
 export interface PreflightResult {
   readonly warnings: readonly string[];
   readonly superuser: boolean;
+  /** 当前账号是否为 schema 下某张表的属主（§16.5）。 */
+  readonly tableOwner: boolean;
   readonly version: number;
 }
 
@@ -114,11 +118,28 @@ export async function preflight(pool: StorePool, options: PreflightOptions): Pro
     warnings.push("连接账号是超级用户：开发环境可用，但审计的\"只能追加\"不防人为篡改");
   }
 
-  return { warnings, superuser, version: actual };
+  // §16.5：表属主同样能禁用触发器，生产环境一并拒绝
+  const tableOwner = await probeTableOwner(pool, options);
+  if (tableOwner) {
+    if (isProduction(options.env)) {
+      throw new Error(
+        "PORTICO_ENV=production 但连接账号是 portico schema 下某张表的属主。\n" +
+          "属主可以 ALTER TABLE … DISABLE TRIGGER，审计的\"只能追加\"就形同虚设；" +
+          "生产环境必须用非属主的受限角色连接，见 packages/store-postgres/sql/roles.sql。",
+      );
+    }
+    warnings.push("连接账号是 portico schema 下某张表的属主：开发环境可用，但审计不防人为篡改");
+  }
+
+  return { warnings, superuser, version: actual, tableOwner };
 }
 
 async function probeSuperuser(pool: StorePool, options: PreflightOptions): Promise<boolean> {
   return options.probeSuperuser === undefined ? isSuperuser(pool) : options.probeSuperuser();
+}
+
+async function probeTableOwner(pool: StorePool, options: PreflightOptions): Promise<boolean> {
+  return options.probeTableOwner === undefined ? isTableOwner(pool) : options.probeTableOwner();
 }
 
 export interface OpenedStores {

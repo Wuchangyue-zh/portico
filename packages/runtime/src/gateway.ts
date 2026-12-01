@@ -53,6 +53,9 @@ export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 /** 执行租约的额外余量：租约 = 能力超时 + 这个值，避免执行中就被判成 uncertain。 */
 export const LEASE_GRACE_MS = 60 * 1000;
 
+/** 占位冲突后的重试次数（§16.4 / S-2）。首试之外再试这么多次。 */
+export const CLAIM_RETRY_LIMIT = 3;
+
 /**
  * 哪些错误算"适配器在产生副作用之前就拒绝了"。
  *
@@ -348,21 +351,17 @@ export class LocalGateway implements GatewayPort {
       throw error;
     }
 
-    let claim: ClaimResult;
-    try {
-      claim = await this.idempotencyStore.claim({
+    const claim = await this.#claimWithRetry(
+      {
         scope,
         requestDigest: digest,
         traceId,
         // 租约要长于能力自己的超时上限，否则还在执行就被判成 uncertain
         leaseMs: contract.timeoutMs + LEASE_GRACE_MS,
         ttlMs: IDEMPOTENCY_TTL_MS,
-      });
-    } catch (cause) {
-      // 占位失败就不执行：拿不到"至多一次"的保证，宁可拒绝
-      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE, traceId, started);
-      throw new UpstreamUnavailable("幂等记录写入失败，已拒绝执行", { cause });
-    }
+      },
+      { actor, contract, params, traceId, started },
+    );
 
     if (claim.kind === "existing") {
       return this.#handleExisting(actor, contract, params, claim.record, digest, traceId, started);
@@ -520,6 +519,61 @@ export class LocalGateway implements GatewayPort {
         capability: capabilityId,
       });
     }
+  }
+
+  /**
+   * 占位，遇到"冲突但记录已被释放"时重试（§16.4 / S-2）。
+   *
+   * 竞态：A 的 INSERT 冲突之后、A 读到记录之前，占位者 B 恰好 release 了
+   * （B 遇到业务拒绝或 attempt 审计失败）。这不是错误状态，只是刚好错开，
+   * 重新 claim 几乎一定成功。原来这里直接抛 UpstreamUnavailable，文案还写着
+   * "幂等记录写入失败"，会误导运维去查数据库。
+   *
+   * 重试上限 3 次（首试 + 3 次重试，共 4 次尝试）：再失败就说明不是偶发竞态，
+   * 应当拒绝而不是继续转圈。
+   */
+  async #claimWithRetry(
+    input: Parameters<IdempotencyStore["claim"]>[0],
+    context: {
+      actor: Actor;
+      contract: CapabilityContract;
+      params: Readonly<Record<string, unknown>>;
+      traceId: string;
+      started: number;
+    },
+  ): Promise<ClaimResult> {
+    let lastCause: unknown;
+    for (let attempt = 0; attempt <= CLAIM_RETRY_LIMIT; attempt += 1) {
+      try {
+        return await this.idempotencyStore.claim(input);
+      } catch (cause) {
+        lastCause = cause;
+        if (attempt < CLAIM_RETRY_LIMIT) {
+          this.#log("idempotency.claim_retry", "conflict_or_released", context.traceId, {
+            capability: context.contract.capabilityId,
+            attempt: attempt + 1,
+          });
+          // 让出事件循环：与竞态方错开时间片，不必真的 sleep
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
+      }
+    }
+
+    // 重试仍失败才拒绝：拿不到"至多一次"的保证，宁可拒绝
+    await this.#auditDeny(
+      context.actor,
+      context.contract,
+      context.params,
+      AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
+      context.traceId,
+      context.started,
+    );
+    throw new UpstreamUnavailable(
+      `幂等占位在重试 ${String(CLAIM_RETRY_LIMIT)} 次后仍未成功，已拒绝执行；请稍后重试`,
+      { details: { retryable: true, attempts: CLAIM_RETRY_LIMIT + 1 }, cause: lastCause },
+    );
   }
 
   /** 已有幂等记录时的分支（设计 §5 的分支表）。 */
