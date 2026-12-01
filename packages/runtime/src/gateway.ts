@@ -30,7 +30,7 @@ import {
 import type { Actor } from "./identity.ts";
 import { isValidIdempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH } from "./idempotency.ts";
 import type { ClaimResult, IdempotencyRecord, IdempotencyScope, IdempotencyStore } from "./idempotency-store.ts";
-import { MemoryIdempotencyStore, leaseExpired } from "./idempotency-store.ts";
+import { MemoryIdempotencyStore, isKnownIdempotencyState, leaseExpired } from "./idempotency-store.ts";
 import { authorize } from "./policy.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { CapabilityRegistry } from "./registry.ts";
@@ -507,6 +507,29 @@ export class LocalGateway implements GatewayPort {
     traceId: string,
     started: number,
   ): Promise<InvocationResult> {
+    // 16.3：库里有、但代码不认识的状态（例如未来版本加的 resolved_executed）。
+    // 必须 fail-closed：既不执行适配器，也不改写记录。放在 digest 比较之前，
+    // 因为未知状态下的 digest 语义不可信。
+    //
+    // 这里直接判"不是已知的三个"而不是只判哨兵 "unknown"：仓储层应当已经把
+    // 未知值收窄成 "unknown"（parseIdempotencyState），但第三方实现未必这么做，
+    // 多一层判断不会有副作用——未知就是不执行。
+    if (!isKnownIdempotencyState(record.state)) {
+      await this.#auditOutcomeSwallowing(
+        actor,
+        contract,
+        params,
+        "UPSTREAM_UNAVAILABLE",
+        traceId,
+        started,
+        "failed",
+      );
+      throw new UpstreamUnavailable(
+        "幂等记录处于当前版本无法识别的状态，已拒绝执行；请升级到与数据库匹配的版本",
+        { details: { trace_id: record.traceId, unknown_state: true } },
+      );
+    }
+
     if (record.requestDigest !== digest) {
       await this.#auditDeny(actor, contract, params, "IDEMPOTENCY_CONFLICT", traceId, started);
       throw new IdempotencyConflict(
