@@ -33,7 +33,7 @@ import {
 import type { Actor } from "./identity.ts";
 import { isValidIdempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH } from "./idempotency.ts";
 import type { ClaimResult, IdempotencyRecord, IdempotencyScope, IdempotencyStore } from "./idempotency-store.ts";
-import { MemoryIdempotencyStore, isKnownIdempotencyState, leaseExpired } from "./idempotency-store.ts";
+import { ClaimRaceError, MemoryIdempotencyStore, isKnownIdempotencyState, leaseExpired } from "./idempotency-store.ts";
 import { authorize } from "./policy.ts";
 import type { PolicyDecision } from "./policy.ts";
 import type { CapabilityRegistry } from "./registry.ts";
@@ -207,6 +207,7 @@ export class LocalGateway implements GatewayPort {
     try {
       validateInput(contract, params);
     } catch (error) {
+      // EXIT:1
       await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
       throw error;
     }
@@ -216,6 +217,7 @@ export class LocalGateway implements GatewayPort {
     let writeKey: string | null = null;
     if (isWrite) {
       if (!idempotencyKey) {
+        // EXIT:2
         await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
         throw new ValidationError(`能力 ${capabilityId} 有业务副作用，必须携带幂等键`, {
           details: { capability_id: capabilityId },
@@ -223,6 +225,7 @@ export class LocalGateway implements GatewayPort {
       }
       // D-34：键由模型自填，只判非空的话一个 900KB 的字符串也能进内存流水。
       if (!isValidIdempotencyKey(idempotencyKey)) {
+        // EXIT:3
         await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
         throw new ValidationError(
           `幂等键不合法：只允许字母、数字与 . _ : -，长度 1–${String(MAX_IDEMPOTENCY_KEY_LENGTH)}`,
@@ -258,6 +261,7 @@ export class LocalGateway implements GatewayPort {
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
       // 适配器缺失属于"执行端配置错误"，审计里按失败记（不是拒绝）
+      // EXIT:4
       await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE, traceId, started, "failed");
       throw new UpstreamUnavailable(reason, { cause });
     }
@@ -299,6 +303,7 @@ export class LocalGateway implements GatewayPort {
       payload = await this.#runWithTimeout(adapter, context, contract.timeoutMs, controller);
     } catch (error) {
       // 失败也留痕，但审计失败不覆盖原始错误：调用方该看到真实原因
+      // EXIT:5
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -311,6 +316,7 @@ export class LocalGateway implements GatewayPort {
       throw error;
     }
 
+    // EXIT:6
     await this.#auditOutcomeOrFail(
       actor,
       contract,
@@ -347,6 +353,7 @@ export class LocalGateway implements GatewayPort {
     try {
       digest = canonicalDigest(context.params);
     } catch (error) {
+      // EXIT:7
       await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
       throw error;
     }
@@ -369,6 +376,7 @@ export class LocalGateway implements GatewayPort {
 
     // attempt 审计：写不进去就撤销占位并拒绝，绝不调适配器
     try {
+      // EXIT:8
       await this.#audit(
         actor,
         contract,
@@ -412,6 +420,7 @@ export class LocalGateway implements GatewayPort {
             capability: contract.capabilityId,
           });
         }
+        // EXIT:9
         await this.#auditOutcomeSwallowing(
           actor,
           contract,
@@ -426,6 +435,7 @@ export class LocalGateway implements GatewayPort {
 
       // 超时或未知异常：结果不确定，之后不再重新执行（P6）
       await this.#markUncertainBestEffort(scope, traceId);
+      // EXIT:10
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -448,6 +458,7 @@ export class LocalGateway implements GatewayPort {
       finalized = await this.idempotencyStore.complete(scope, cacheable ? payload : null, traceId);
     } catch (cause) {
       await this.#markUncertainBestEffort(scope, traceId);
+      // EXIT:11
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -475,6 +486,7 @@ export class LocalGateway implements GatewayPort {
       });
     }
 
+    // EXIT:12
     await this.#auditOutcomeOrFail(
       actor,
       contract,
@@ -547,6 +559,25 @@ export class LocalGateway implements GatewayPort {
       try {
         return await this.idempotencyStore.claim(input);
       } catch (cause) {
+        // S-2（§17）：**只**对"冲突且记录已被释放"这个竞态重试。
+        // 连接失败、语句超时、权限问题都是真故障，重试只会把一次故障放大成
+        // 四次尝试；直接 fail-closed。
+        if (!(cause instanceof ClaimRaceError)) {
+          // EXIT:13
+          await this.#auditDeny(
+            context.actor,
+            context.contract,
+            context.params,
+            AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
+            context.traceId,
+            context.started,
+          );
+          throw new UpstreamUnavailable(
+            `幂等占位失败，已拒绝执行：${cause instanceof Error ? cause.constructor.name : "unknown"}`,
+            { details: { retryable: false }, cause },
+          );
+        }
+
         lastCause = cause;
         if (attempt < CLAIM_RETRY_LIMIT) {
           this.#log("idempotency.claim_retry", "conflict_or_released", context.traceId, {
@@ -562,6 +593,7 @@ export class LocalGateway implements GatewayPort {
     }
 
     // 重试仍失败才拒绝：拿不到"至多一次"的保证，宁可拒绝
+    // EXIT:14
     await this.#auditDeny(
       context.actor,
       context.contract,
@@ -594,6 +626,7 @@ export class LocalGateway implements GatewayPort {
     // 未知值收窄成 "unknown"（parseIdempotencyState），但第三方实现未必这么做，
     // 多一层判断不会有副作用——未知就是不执行。
     if (!isKnownIdempotencyState(record.state)) {
+      // EXIT:15
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -610,6 +643,7 @@ export class LocalGateway implements GatewayPort {
     }
 
     if (record.requestDigest !== digest) {
+      // EXIT:16
       await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.IDEMPOTENCY_CONFLICT, traceId, started);
       throw new IdempotencyConflict(
         "同一幂等键提交了不同参数，已拒绝；请使用新的幂等键发起新指令",
@@ -619,6 +653,7 @@ export class LocalGateway implements GatewayPort {
     // §16.3：人工核对结论为"已执行"。终态，重放返回 ALREADY_EXECUTED，
     // 不再调用适配器；响应没有缓存（人工核对时就明确不信任旧结果）。
     if (record.state === "resolved_executed") {
+      // EXIT:17
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -635,6 +670,7 @@ export class LocalGateway implements GatewayPort {
     }
 
     if (record.state === "succeeded") {
+      // EXIT:18
       await this.#auditOutcomeOrFail(
         actor,
         contract,
@@ -652,15 +688,59 @@ export class LocalGateway implements GatewayPort {
         // 租约过期但状态还是 in_progress：执行者可能已写完没来得及收尾。
         // 落成 uncertain，之后不再重新执行。用**记录自己的** trace 作条件：
         // 万一正主在这期间收尾成功，这次 markUncertain 会因 0 行而不生效。
-        const flipped = await this.idempotencyStore.markUncertain(record.scope, record.traceId);
+        // M-2（§17）：markUncertain / get 抛出的异常也必须留痕。
+        // （下面三处 #auditOutcomeSwallowing 就是新增的审计出口）
+        // 原来这两个 await 直接裸奔，异常会绕过所有审计跑到调用方那里。
+        let flipped: boolean;
+        try {
+          flipped = await this.idempotencyStore.markUncertain(record.scope, record.traceId);
+        } catch (error) {
+          // EXIT:19
+          await this.#auditOutcomeSwallowing(
+            actor,
+            contract,
+            params,
+            AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
+            traceId,
+            started,
+            "failed",
+          );
+          throw error;
+        }
         if (!flipped) {
           this.#log("idempotency.stale_finalize", "lease_expiry_no_match", traceId, {
             capability: contract.capabilityId,
           });
           // 记录已被正主收尾：读一次当前状态，按新状态重新走分支
-          const current = await this.idempotencyStore.get(record.scope);
+          let current: IdempotencyRecord | null;
+          try {
+            current = await this.idempotencyStore.get(record.scope);
+          } catch (error) {
+            // EXIT:20
+            await this.#auditOutcomeSwallowing(
+              actor,
+              contract,
+              params,
+              AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
+              traceId,
+              started,
+              "failed",
+            );
+            throw error;
+          }
           if (current === null) {
-            // 收尾后又被人 release 了（极罕见）：按"没抢到"拒绝，不执行第二次
+            // 收尾后又被人 release 了（极罕见）：按"没抢到"拒绝，不执行第二次。
+            // M-2：这个出口原来完全不写审计。
+            // EXIT:21
+            await this.#auditOutcomeSwallowing(
+              actor,
+              contract,
+              params,
+              AUDIT_REASON_CODES.IDEMPOTENCY_CONFLICT,
+              traceId,
+              started,
+              "rejected",
+            );
             throw new IdempotencyConflict("同一幂等键的记录状态刚刚变化，请重试", {
               details: { retryable: true },
             });
@@ -668,6 +748,7 @@ export class LocalGateway implements GatewayPort {
           return this.#handleExisting(actor, contract, params, current, digest, traceId, started);
         }
       }
+      // EXIT:22
       await this.#auditOutcomeSwallowing(
         actor,
         contract,
@@ -684,6 +765,7 @@ export class LocalGateway implements GatewayPort {
     }
 
     // in_progress 且租约仍在：正在执行，让调用方稍后重试
+    // EXIT:23
     await this.#auditOutcomeSwallowing(
       actor,
       contract,
@@ -753,6 +835,7 @@ export class LocalGateway implements GatewayPort {
       // 审计失败必须吞掉：拒绝本身是安全的，不能让"记不下来"变成放行，
       // 也不能让审计故障盖掉本该返回的 Forbidden。
       try {
+        // EXIT:24
         await this.auditor.record({
           orgId: actor.orgId,
           actorId: actor.subjectId,
@@ -787,6 +870,7 @@ export class LocalGateway implements GatewayPort {
     }
     // M-4：走 #auditDeny。审计失败要吞掉——拒绝本身是安全的，不能让
     // "记不下来"把 Forbidden 变成一个 500，也不能让审计库的错误顶掉拒绝原因。
+    // EXIT:25
     await this.#auditDeny(
       actor,
       contract,

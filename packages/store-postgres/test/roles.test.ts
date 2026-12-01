@@ -219,7 +219,7 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
 
 // 让"没开开关"这件事在输出里可见，而不是静默什么都不跑
 if (!ENABLED) {
-  // eslint-disable-next-line no-console -- 明确告诉人为什么没跑
+   
   console.log(
     `[skip] roles.sql 测试：PORTICO_ROLE_TESTS=${
       process.env["PORTICO_ROLE_TESTS"] ?? "(未设置)"

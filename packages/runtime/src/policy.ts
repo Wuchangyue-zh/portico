@@ -19,10 +19,6 @@ function sortedList(values: Iterable<string>): string[] {
   return [...values].sort();
 }
 
-function pythonListRepr(values: readonly string[]): string {
-  return `[${values.map((value) => `'${value}'`).join(", ")}]`;
-}
-
 export class PolicyDecision {
   readonly allowed: boolean;
   readonly reason: string;
@@ -124,10 +120,12 @@ export function authorize(
         // 显式请求越权范围：拒绝并说明，不做静默改写。
         // 静默改成自己有权的那部分会让用户以为是"查全了但没数据"，
         // 这比报错更危险。
-        return deny(
-          `请求的 ${dimension}=${pythonListRepr(outside)} ` +
-            `超出授权范围 ${pythonListRepr(sortedList(allowedValues))}`,
-        );
+        //
+        // M-1（§17）：**不把请求里的取值写进 reason**。policy 跑在 validateInput
+        // 之前，这些值是模型原样给的、完全未校验；它们会被原样写进审计的
+        // reason_detail 并发给调用方。只说"哪个维度越界"就够了——调用方本来就知道
+        // 自己传了什么，运维也不需要从审计里读到别人塞进来的字符串。
+        return deny(`请求的 ${dimension} 超出授权范围`);
       }
     }
   }
