@@ -7,7 +7,8 @@
  *    `ERR_INVALID_URL`，而 llhttp 允许 `[` 出现在请求目标里。原来这行在 async handler
  *    的最外层、返回值被 `void` 丢掉，于是一条未认证的畸形请求就能让进程退出（B5-1）。
  *
- * 2. **网关密钥。** 所有 `/mcp` 请求（POST/GET/DELETE）先验密钥再进协议层（D-33）。
+ * 2. **认证前置检查。** 所有 `/mcp` 请求（POST/GET/DELETE）先过当前认证模式的
+ *    precheck 再进协议层（D-33）：obot 模式验网关密钥，Bearer 类模式验令牌。
  *    否则未认证方可以拿到全部工具的 schema，也能开长连接占资源。
  *
  * 3. **重复头检测。** Node 的 `IncomingMessage.headers` 会把同名的重复头用 `", "`
@@ -27,7 +28,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import type { PorticoMcpApp } from "./server.ts";
-import { HDR_GATEWAY_SECRET, secretMatches, WATCHED_HEADERS } from "../integrations/obot.ts";
+import { WATCHED_HEADERS } from "../integrations/obot.ts";
 import { buildMcpServer } from "./server.ts";
 
 /** 请求体上限：MCP 的 JSON-RPC 消息都很小，超过这个数一定是异常。 */
@@ -35,16 +36,22 @@ export const MAX_BODY_BYTES = 1_000_000;
 
 export const MCP_PATH = "/mcp";
 
-/** 只看这几类头的重复情况：它们是信任判定用到的输入。 */
-const WATCHED = new Set<string>(WATCHED_HEADERS.map((name) => name.toLowerCase()));
-
-/** 从 rawHeaders 里找出出现多次的受关注头（大小写不敏感）。 */
-export function findDuplicateHeaders(rawHeaders: readonly string[]): string[] {
+/**
+ * 从 rawHeaders 里找出出现多次的受关注头（大小写不敏感）。
+ *
+ * 只看参与信任判定的头。缺省是 obot 模式那几个；其他模式由认证器给出
+ * （`Authenticator.watchedHeaders`，例如 Bearer 模式的 authorization）。
+ */
+export function findDuplicateHeaders(
+  rawHeaders: readonly string[],
+  watchedHeaders: readonly string[] = WATCHED_HEADERS,
+): string[] {
+  const watched = new Set<string>(watchedHeaders.map((name) => name.toLowerCase()));
   const seen = new Map<string, number>();
   // rawHeaders 是 [name, value, name, value, ...]
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
     const name = (rawHeaders[index] ?? "").toLowerCase();
-    if (!WATCHED.has(name)) {
+    if (!watched.has(name)) {
       continue;
     }
     seen.set(name, (seen.get(name) ?? 0) + 1);
@@ -239,21 +246,25 @@ async function handleRequest(
     return;
   }
 
-  // D-33：所有 /mcp 请求（POST/GET/DELETE）都先过网关密钥。
+  // D-33：所有 /mcp 请求（POST/GET/DELETE）都先过当前认证模式的前置检查。
   // 在重复头检测之前做：未认证方不该知道"你的头重复了"这种细节。
-  const presented = firstRawHeader(req.rawHeaders, HDR_GATEWAY_SECRET);
-  if (presented === "" || !secretMatches(presented, app.gatewaySecret)) {
+  const authenticator = app.authenticator;
+  const check = await authenticator.precheck((name) => firstRawHeader(req.rawHeaders, name));
+  if (!check.ok) {
     logMcpEvent(log, {
       event: "mcp.拒绝",
-      reason: presented === "" ? "missing_gateway_secret" : "bad_gateway_secret",
+      reason: check.reason,
       trace,
       path: url.pathname,
     });
-    sendJsonRpcError(res, 401, -32_601, "未认证：缺少或错误的网关证明头");
+    if (check.challenge !== undefined) {
+      res.setHeader("www-authenticate", check.challenge);
+    }
+    sendJsonRpcError(res, 401, -32_601, check.message);
     return;
   }
 
-  const duplicates = findDuplicateHeaders(req.rawHeaders);
+  const duplicates = findDuplicateHeaders(req.rawHeaders, authenticator.watchedHeaders);
   if (duplicates.length > 0) {
     // 重复的归属头无法判断哪个是真的，一律拒，不做"取第一个"的猜测。
     // 只报头名，不报头值。

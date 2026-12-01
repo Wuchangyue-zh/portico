@@ -33,7 +33,11 @@ import { Forbidden, PorticoError, ValidationError } from "../errors.ts";
 import type { Actor } from "../identity.ts";
 import type { CapabilityRegistry } from "../registry.ts";
 import type { HeaderBag } from "../integrations/obot.ts";
-import { CallerAttribution, IdentityBridge } from "../integrations/obot.ts";
+import { IdentityBridge, ObotAuthenticator } from "../integrations/obot.ts";
+import type { Authenticator } from "../auth/authenticator.ts";
+import type { AuthConfig } from "../auth/factory.ts";
+import { readAuthConfigFromEnv } from "../auth/factory.ts";
+import { assertGatewaySecret } from "../auth/secret.ts";
 
 /** MCP 工具名 → 能力 ID。工具名用下划线，契约 ID 用点号（与 Python 版一致）。 */
 export interface ToolBinding {
@@ -73,29 +77,8 @@ import {
   MAX_IDEMPOTENCY_KEY_LENGTH,
 } from "../idempotency.ts";
 
-/** 密钥最短长度。太短的共享密钥等于没有。 */
-export const MIN_SECRET_LENGTH = 16;
-
-/**
- * 校验网关共享密钥。空、全空白、过短都在这里拒。
- *
- * 构造函数与 readConfigFromEnv 共用同一份判断：只在读环境变量时检查的话，
- * 直接 `new PorticoMcpApp({gatewaySecret: "x"})` 仍然能建起来（评审 §4 ②）。
- */
-export function assertGatewaySecret(secret: string): void {
-  if (secret === "") {
-    throw new ValidationError("必须配置网关共享密钥，否则任何人都能伪造身份头");
-  }
-  if (secret.trim() === "") {
-    throw new ValidationError("网关共享密钥不能全是空白字符");
-  }
-  if (secret.length < MIN_SECRET_LENGTH) {
-    throw new ValidationError(
-      `网关共享密钥太短（至少 ${String(MIN_SECRET_LENGTH)} 个字符）。` +
-        "过短的共享密钥可被暴力猜测，等于没有这道防线。",
-    );
-  }
-}
+/** 共享密钥校验挪到了 auth/secret.ts（避免循环导入），这里保留原导出路径。 */
+export { MIN_SECRET_LENGTH, assertGatewaySecret } from "../auth/secret.ts";
 
 /** 控制工具的入参结构：不接受任何参数。 */
 const EMPTY_INPUT_SCHEMA = {
@@ -108,7 +91,13 @@ export interface PorticoMcpAppOptions {
   readonly gateway: GatewayPort;
   readonly registry: CapabilityRegistry;
   readonly bridge: IdentityBridge;
-  readonly gatewaySecret: string;
+  /**
+   * 认证方式二选一：
+   *   - `gatewaySecret`：obot 模式（认证接口抽出之前唯一的形态，保持兼容）；
+   *   - `authenticator`：任意认证模式（见 auth/factory.ts）。
+   */
+  readonly gatewaySecret?: string;
+  readonly authenticator?: Authenticator;
   readonly orgId?: string;
   readonly tools?: readonly ToolBinding[];
 }
@@ -123,17 +112,30 @@ export class PorticoMcpApp {
   readonly gateway: GatewayPort;
   readonly registry: CapabilityRegistry;
   readonly bridge: IdentityBridge;
+  readonly authenticator: Authenticator;
+  /** obot 模式下的网关共享密钥；其他模式为空串。 */
   readonly gatewaySecret: string;
   readonly tools: readonly ToolBinding[];
   readonly #orgId: string;
 
   constructor(options: PorticoMcpAppOptions) {
-    // D-26：与 readConfigFromEnv 用同一份校验，直接构造也不能用"x"这样的密钥
-    assertGatewaySecret(options.gatewaySecret);
+    if (options.authenticator !== undefined && options.gatewaySecret !== undefined) {
+      // 两样都给时无法判断调用方想要哪种信任边界，不猜
+      throw new ValidationError("gatewaySecret 与 authenticator 只能二选一");
+    }
+    if (options.authenticator !== undefined) {
+      this.authenticator = options.authenticator;
+      this.gatewaySecret = "";
+    } else {
+      // D-26：与 readConfigFromEnv 用同一份校验，直接构造也不能用"x"这样的密钥
+      const secret = options.gatewaySecret ?? "";
+      assertGatewaySecret(secret);
+      this.authenticator = new ObotAuthenticator(secret);
+      this.gatewaySecret = secret;
+    }
     this.gateway = options.gateway;
     this.registry = options.registry;
     this.bridge = options.bridge;
-    this.gatewaySecret = options.gatewaySecret;
     this.#orgId = options.orgId ?? "org-demo";
     this.tools = options.tools ?? DEFAULT_TOOLS;
   }
@@ -144,11 +146,22 @@ export class PorticoMcpApp {
 
   // ---- 身份 ----
 
+  /**
+   * 同步版本，只用于 obot 模式（测试与旧调用方）。
+   * 其他模式的凭据校验可能是异步的（例如 JWT 验签），请用 {@link authenticate}。
+   */
   actorFromHeaders(headers: HeaderBag): Actor {
-    const attribution = CallerAttribution.fromHeaders(headers, {
-      gatewaySecret: this.gatewaySecret,
-    });
-    return this.bridge.resolve(attribution);
+    if (!(this.authenticator instanceof ObotAuthenticator)) {
+      throw new ValidationError(
+        `actorFromHeaders 只用于 obot 模式；当前是 ${this.authenticator.mode}，请用 authenticate()`,
+      );
+    }
+    return this.bridge.resolve(this.authenticator.attributionFromHeaders(headers));
+  }
+
+  /** 按当前认证模式解析调用人，再映射成 Actor（认证设计 §5）。 */
+  async authenticate(headers: HeaderBag): Promise<Actor> {
+    return this.bridge.resolveCaller(await this.authenticator.authenticate(headers));
   }
 
   // ---- 能力发现 ----
@@ -385,7 +398,7 @@ async function runTool(
   options: { logger?: McpToolLogger; trace: string; toolName: string },
 ): Promise<{ content: { type: "text"; text: string }[] }> {
   try {
-    const actor = app.actorFromHeaders(headersFromExtra(extra));
+    const actor = await app.authenticate(headersFromExtra(extra));
     const contract = app.registry.latest(capabilityId);
     if (contract === null) {
       throw new Forbidden("能力不存在或无权访问");
@@ -466,7 +479,7 @@ export function buildMcpServer(app: PorticoMcpApp, options: McpServerToolsOption
         };
       }
       try {
-        const actor = app.actorFromHeaders(headersFromExtra(extra));
+        const actor = await app.authenticate(headersFromExtra(extra));
         return {
           content: toText({ capabilities: app.listCapabilities(actor) }),
         };
@@ -513,7 +526,10 @@ export function buildMcpServer(app: PorticoMcpApp, options: McpServerToolsOption
 // ---- 启动 ----
 
 export interface McpServerConfig {
+  /** obot 模式下的网关共享密钥；其他模式为空串。 */
   readonly gatewaySecret: string;
+  /** 认证配置。缺省时按 gatewaySecret 走 obot 模式（兼容旧调用方）。 */
+  readonly auth?: AuthConfig;
   readonly orgId: string;
   readonly host: string;
   readonly port: number;
@@ -532,16 +548,8 @@ const DECIMAL_PORT = /^\d+$/;
  * 对应 Python 的 create_app_from_env（那里用 SystemExit）。
  */
 export function readConfigFromEnv(env: Record<string, string | undefined>): McpServerConfig {
-  const gatewaySecret = env["PORTICO_GATEWAY_SECRET"] ?? "";
-  if (gatewaySecret === "") {
-    throw new ValidationError(
-      "未配置 PORTICO_GATEWAY_SECRET。\n" +
-        "该密钥必须在 Obot 的 MCP Server 配置中作为静态 header 一同设置，\n" +
-        "用来证明请求确实来自网关——X-Obot-* 归属头本身没有签名。",
-    );
-  }
-  // D-26：与构造函数共用同一份判断（空、全空白、过短）
-  assertGatewaySecret(gatewaySecret);
+  // 认证模式（obot / dev-token）及其凭据；D-26 的密钥校验也在这里面
+  const auth = readAuthConfigFromEnv(env);
 
   // D-27：空串会让 server.listen(port, "") 绑到 :: / 0.0.0.0，悄悄绕开默认值
   const rawHost = env["PORTICO_HOST"];
@@ -561,7 +569,8 @@ export function readConfigFromEnv(env: Record<string, string | undefined>): McpS
   }
 
   return {
-    gatewaySecret,
+    gatewaySecret: auth.mode === "obot" ? auth.gatewaySecret : "",
+    auth,
     orgId: env["PORTICO_ORG_ID"] ?? "org-demo",
     host,
     port,
