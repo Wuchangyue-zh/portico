@@ -260,6 +260,22 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
   - `resolve` 必须带 `--by` 和 `--note`，执行时会同时写一条审计。
 - **换行符**：仓库强制 `*.sql` 使用 LF。如果你在加这条规则之前已用 CRLF 克隆了仓库，`git status` 可能会显示迁移文件有改动（只是换行不同），执行一次 `git checkout -- packages/store-postgres/migrations/` 即可。迁移的 checksum 不受换行影响。
 
+## 4.2 企业微信机器人（`pnpm bot:serve`）
+
+链路：企业微信回调 → 机器人（验签解密、查身份目录、签断言）→ Portico（`assertion` 模式）→ 大模型 → 机器人把结果主动推回员工。
+
+1. **生成签名密钥**：`pnpm bot:keygen`。私钥写入 `.env` 的 `PORTICO_BOT_SIGNING_KEY`，公钥写入 `PORTICO_ASSERTION_PUBLIC_KEYS`，两者都**不打印到屏幕**。如果 `.env` 里已经有这两项，命令会拒绝覆盖；确实要换新密钥时加 `--force`。机器人和 Portico 分开部署时，私钥只放在机器人那台机器上，Portico 那边只配公钥。
+2. **Portico 端**：`PORTICO_AUTH_MODE=assertion`，再配 `PORTICO_ASSERTION_ISSUER` / `PORTICO_ASSERTION_AUDIENCE`，与机器人用同一组值。然后 `pnpm mcp:serve`（会读取 `.env`）。
+3. **机器人端**：配好 `PORTICO_WECOM_*`（5 项）、`PORTICO_BOT_DIRECTORY`、`PORTICO_BOT_PORTICO_URL`、`PORTICO_LLM_*`，然后 `pnpm bot:serve`。默认监听 `127.0.0.1:8100`，回调路径 `/wecom/callback`，健康检查 `/healthz`。缺任何一项都会以退出码 1 结束，报错里只给变量名。
+4. **企业微信后台**：
+   - 自建应用的**可见范围**要包含参与试点的员工。不在范围内的员工发不了消息，机器人也推不过去（接口会报 invaliduser）。
+   - "接收消息"里的 URL 填公网 HTTPS 地址，通过反向代理或隧道转发到上一步的回调路径；Token 和 EncodingAESKey 要与 `.env` 一致。点保存时企业微信会立即发 GET 验证，机器人必须已经在运行。
+   - 如果主动发消息报 60020，就把服务器的出口 IP 加进应用的"企业可信 IP"。出口 IP 必须固定，开发机的出口 IP 会变化，不适合正式部署。
+5. **已知限制（试点阶段）**：
+   - 待确认的写操作只保存在内存里，重启后全部作废，员工需要重新发起。
+   - 身份目录是静态表，员工离职、调岗都要手动改表。
+   - 只能单实例运行：防重放、消息去重、待确认操作都是进程内状态。
+
 ## 5. 已知的坑
 
 | 坑 | 说明 |
