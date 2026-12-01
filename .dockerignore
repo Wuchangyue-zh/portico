@@ -1,0 +1,29 @@
+# 构建上下文排除项。
+#
+# 最关键的一条是 node_modules：宿主机（尤其是 pnpm）的 node_modules 里是指向
+# 全局 store 的软链，拷进镜像后全是断链，会把容器里 `pnpm install` 装好的依赖
+# 覆盖掉。实测过一次：镜像能构建成功，但运行时 `Cannot find package 'pg'`。
+node_modules/
+**/node_modules/
+
+# 本地环境与密钥
+.env
+.env.*
+!.env.example
+
+# 版本库与构建产物
+.git/
+.gitignore
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# 文档与示例数据：运行镜像不需要
+docs/
+poc/
+tools/
+**/*.md
+**/*.docx
+**/*.xlsx
+**/*.pdf

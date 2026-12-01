@@ -22,8 +22,11 @@ WORKDIR /app
 # 先只拷清单，让依赖层可缓存（scripts/ 不是 workspace 包，只是一组 .ts 文件，
 # 由根目录的 tsconfig 检查，所以这里不需要它的清单）
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+# 工作区里每个包的清单都要在 install 之前就位，否则 pnpm 不会为它建 node_modules，
+# 运行时按包名解析依赖会直接 ERR_MODULE_NOT_FOUND（store-postgres 的 pg 就是这样漏掉的）。
 COPY packages/contract/package.json packages/contract/
 COPY packages/runtime/package.json packages/runtime/
+COPY packages/store-postgres/package.json packages/store-postgres/
 COPY examples/mock-legacy/package.json examples/mock-legacy/
 
 RUN pnpm install --frozen-lockfile --prod=false
