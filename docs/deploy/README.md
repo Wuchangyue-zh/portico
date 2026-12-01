@@ -203,8 +203,9 @@ docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
 镜像内默认 `PORTICO_HOST=0.0.0.0`（容器里必须监听外部接口），所以**端口映射要绑到
 `127.0.0.1`**，不要把 8099 暴露到宿主机的公网接口。
 
-`[未实测]` 本机没有 Docker，镜像未经 `docker build` 验证。首次使用时请先构建一次，
-再按第 3 节验证。
+镜像已在 CI 的 `Docker image` job 中实测（2026-12-01 起每次 push 都跑）：`docker build` → 以 `-p 127.0.0.1:8099:8099` 启动 → 健康检查 healthy → 不带密钥 `POST /mcp` 返回 401 → 带密钥完成 initialize。
+`.dockerignore` 排除了宿主机的 `node_modules`，否则会覆盖容器内的安装结果。
+CI 只验证到 initialize；带身份的 `tools/call` 由 `pnpm smoke:mcp` 覆盖，它不在容器内运行。
 
 ## 4.1 数据库与升级顺序
 
@@ -220,11 +221,21 @@ docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
 - **升级顺序必须是：先迁移，再升级代码。**
   1. 用新版本的 `db:migrate` 把数据库升到新版本；
   2. 再滚动替换应用进程。
+
+  **例外：从 0002 及更早的版本升级到 0003 及以上时**，必须分三步：
+  1. 先发布包含兼容补丁 `c79a53d` 的版本（它遇到未知的幂等状态时会拒绝执行），并确认所有实例都已替换；
+  2. 再执行 `db:migrate`，应用 0003/0004；
+  3. 最后发布其余代码。
+  这样做是因为旧版本读到 `resolved_executed` 状态时会无限递归。0004 已对这种情况做了数据层兜底，但仍然要按这个顺序升级。
   
   因此每个迁移都必须兼容上一个版本的代码，只做加列、加表、加约束这类向后兼容的变更。需要删列或改语义时，拆成两次发布完成。
 - **回滚代码**：数据库已经升到新版本后，旧代码会拒绝启动。所以回滚代码前，要么同时回退数据库（需要人工处理），要么只做前滚修复。
 - **uncertain 记录**：写操作超时后结果未知，这类记录不会被自动清理，需要人工核对（核对工具排在 M1）。
-- **生产环境的数据库角色**：见 `packages/store-postgres/sql/roles.sql`，尚未实测。
+- **生产环境的数据库角色**：见 `packages/store-postgres/sql/roles.sql`。已在 CI 的一次性 Postgres 容器里实测（`PORTICO_ROLE_TESTS=1`，9 项）：`portico_app` 能写审计，不能 UPDATE/DELETE/DDL，也不能调用 purge，并且不是任何表的属主；`portico_maint` 能调用 purge，不能 DDL。生产环境下，运行时账号如果是表属主，进程会拒绝启动。
+- **运维命令**：
+  - `pnpm db:purge`：按 `PORTICO_AUDIT_RETENTION_DAYS`（默认 180 天）清理，由 cron 或 systemd timer 调度。
+  - `pnpm db:uncertain list|check|resolve`：人工核对结果未知的写操作。`check` 在有超期记录时返回退出码 2，可以接监控。
+  - `resolve` 必须带 `--by` 和 `--note`，执行时会同时写一条审计。
 - **换行符**：仓库强制 `*.sql` 使用 LF。如果你在加这条规则之前已用 CRLF 克隆了仓库，`git status` 可能会显示迁移文件有改动（只是换行不同），执行一次 `git checkout -- packages/store-postgres/migrations/` 即可。迁移的 checksum 不受换行影响。
 
 ## 5. 已知的坑
