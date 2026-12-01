@@ -1,0 +1,22 @@
+{
+  "name": "@portico/im-bot",
+  "version": "0.0.0",
+  "private": true,
+  "description": "IM 机器人服务（企业微信优先）：平台消息验签解密、身份映射、签发调用人断言、大模型工具调用循环（对应 docs/Portico-认证设计-2026-12-01.md §10）",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@portico/runtime": "workspace:*",
+    "jose": "^6.2.19"
+  }
+}

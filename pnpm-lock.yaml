@@ -67,6 +67,15 @@ importers:
         specifier: ^8.20.0
         version: 8.20.0
 
+  packages/im-bot:
+    dependencies:
+      '@portico/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      jose:
+        specifier: ^6.2.19
+        version: 6.2.19
+
   packages/runtime:
     dependencies:
       '@modelcontextprotocol/sdk':
