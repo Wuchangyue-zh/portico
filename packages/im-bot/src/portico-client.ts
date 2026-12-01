@@ -1,0 +1,151 @@
+/**
+ * 机器人服务作为 MCP 客户端连接 Portico（认证设计 §10.1 第 4 步）。
+ *
+ * 每一轮对话开一个会话，带着这一轮的调用人断言；会话结束就关掉。身份只在断言里，
+ * 工具参数里任何"代表谁"的字段 Portico 都不认（它们会被契约的 additionalProperties 拒掉）。
+ */
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+import { IDEMPOTENCY_KEY_PARAM } from "@portico/runtime";
+
+export interface PorticoTool {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+  /**
+   * 是否有业务副作用。Portico 只给有副作用的能力注入幂等键（D-22），
+   * 所以 schema 里有 idempotency_key 就是写操作。
+   */
+  readonly isWrite: boolean;
+}
+
+export interface ToolOutcome {
+  readonly status: "succeeded" | "failed";
+  /** Portico 返回的原始文本（JSON）。 */
+  readonly text: string;
+  readonly errorCode?: string;
+}
+
+export interface PorticoSession {
+  listTools(): Promise<PorticoTool[]>;
+  callTool(
+    name: string,
+    args: Readonly<Record<string, unknown>>,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ToolOutcome>;
+  close(): Promise<void>;
+}
+
+export interface PorticoConnector {
+  open(assertion: string): Promise<PorticoSession>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** 从 Portico 的工具结果文本里读出状态与错误码。读不出来按失败处理。 */
+export function parseToolOutcome(text: string): ToolOutcome {
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = asRecord(JSON.parse(text));
+  } catch {
+    payload = null;
+  }
+  if (payload?.["status"] === "succeeded") {
+    return { status: "succeeded", text };
+  }
+  const code = asRecord(payload?.["error"])?.["code"];
+  return typeof code === "string" ? { status: "failed", text, errorCode: code } : { status: "failed", text };
+}
+
+function firstText(content: unknown): string {
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  for (const item of content) {
+    const part = asRecord(item);
+    const text = part?.["text"];
+    if (part?.["type"] === "text" && typeof text === "string") {
+      return text;
+    }
+  }
+  return "";
+}
+
+class McpPorticoSession implements PorticoSession {
+  readonly #client: Client;
+
+  constructor(client: Client) {
+    this.#client = client;
+  }
+
+  async listTools(): Promise<PorticoTool[]> {
+    const result = await this.#client.listTools();
+    return result.tools.map((tool) => {
+      const inputSchema: Record<string, unknown> = { ...tool.inputSchema };
+      const properties = asRecord(inputSchema["properties"]);
+      return {
+        name: tool.name,
+        description: tool.description ?? "",
+        inputSchema,
+        isWrite: properties !== null && Object.hasOwn(properties, IDEMPOTENCY_KEY_PARAM),
+      };
+    });
+  }
+
+  async callTool(
+    name: string,
+    args: Readonly<Record<string, unknown>>,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<ToolOutcome> {
+    const result = await this.#client.callTool(
+      { name, arguments: { ...args } },
+      undefined,
+      options.signal === undefined ? undefined : { signal: options.signal },
+    );
+    const text = firstText((result as { content?: unknown }).content);
+    return parseToolOutcome(text);
+  }
+
+  async close(): Promise<void> {
+    await this.#client.close();
+  }
+}
+
+export class McpPorticoConnector implements PorticoConnector {
+  readonly #url: URL;
+
+  constructor(url: string) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("Portico 的 MCP 地址不是合法的 URL");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Portico 的 MCP 地址必须是 http 或 https");
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new Error("Portico 的 MCP 地址不能带账号");
+    }
+    this.#url = parsed;
+  }
+
+  async open(assertion: string): Promise<PorticoSession> {
+    const client = new Client({ name: "portico-im-bot", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(this.#url, {
+      requestInit: { headers: { authorization: `Bearer ${assertion}` } },
+    });
+    try {
+      await client.connect(transport);
+    } catch (error) {
+      await client.close().catch(() => undefined);
+      throw error;
+    }
+    return new McpPorticoSession(client);
+  }
+}

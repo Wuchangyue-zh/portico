@@ -17,6 +17,10 @@
   },
   "dependencies": {
     "@portico/runtime": "workspace:*",
-    "jose": "^6.2.19"
+    "jose": "^6.2.19",
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "devDependencies": {
+    "@portico/mock-legacy": "workspace:*"
   }
 }
