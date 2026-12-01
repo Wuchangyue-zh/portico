@@ -16,6 +16,7 @@ export * from "./canonical.ts";
 export * from "./audit-reason.ts";
 export * from "./audit.ts";
 export * from "./idempotency-store.ts";
+export * from "./reconcile.ts";
 
 // Obot 归属头与身份桥（对应 mcp_adapter/attribution.py）
 export * from "./integrations/obot.ts";

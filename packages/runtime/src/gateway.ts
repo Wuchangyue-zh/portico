@@ -22,6 +22,7 @@ import type { AuditReasonCode } from "./audit-reason.ts";
 import { MemoryAuditSink, retentionDeadline } from "./audit.ts";
 import { canonicalDigest } from "./canonical.ts";
 import {
+  AlreadyExecuted,
   AuditUnavailable,
   Forbidden,
   IdempotencyConflict,
@@ -558,6 +559,24 @@ export class LocalGateway implements GatewayPort {
       await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.IDEMPOTENCY_CONFLICT, traceId, started);
       throw new IdempotencyConflict(
         "同一幂等键提交了不同参数，已拒绝；请使用新的幂等键发起新指令",
+      );
+    }
+
+    // §16.3：人工核对结论为"已执行"。终态，重放返回 ALREADY_EXECUTED，
+    // 不再调用适配器；响应没有缓存（人工核对时就明确不信任旧结果）。
+    if (record.state === "resolved_executed") {
+      await this.#auditOutcomeSwallowing(
+        actor,
+        contract,
+        params,
+        AUDIT_REASON_CODES.IDEMPOTENT_REPLAY,
+        traceId,
+        started,
+        "succeeded",
+      );
+      throw new AlreadyExecuted(
+        "该幂等键的调用已被人工核对为「已执行」，结果没有缓存；请勿重复提交",
+        { details: { executed: true, cached_result: false, trace_id: record.traceId } },
       );
     }
 

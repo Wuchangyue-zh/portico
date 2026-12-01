@@ -26,6 +26,11 @@ export const ERROR_CODES = {
    * 那会走到重放分支，把已经执行过的那次结果取回来。
    */
   AUDIT_UNAVAILABLE: "AUDIT_UNAVAILABLE",
+  /**
+   * 人工核对确认"上游已经执行过"，但结果没有缓存（或不需要缓存）。
+   * 调用方**不要**换新键重试——那会造成重复执行；应把这次当作已完成。
+   */
+  ALREADY_EXECUTED: "ALREADY_EXECUTED",
 } as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
@@ -126,4 +131,15 @@ export class InvalidContract extends PorticoError {
 export class AuditUnavailable extends PorticoError {
   override readonly code = ERROR_CODES.AUDIT_UNAVAILABLE;
   override readonly httpStatus: number = 503;
+}
+
+/**
+ * 人工核对结论为"已执行"：重放时返回它，不再调用适配器。
+ *
+ * 409 而不是 503：这不是暂时性故障，重试没有意义——调用方应当把它当成
+ * "那次调用其实成功了，只是结果没有缓存"。
+ */
+export class AlreadyExecuted extends PorticoError {
+  override readonly code = ERROR_CODES.ALREADY_EXECUTED;
+  override readonly httpStatus: number = 409;
 }

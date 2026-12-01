@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   ERROR_CODES,
+  AlreadyExecuted,
   AuditUnavailable,
   Forbidden,
   IdempotencyConflict,
@@ -35,6 +36,12 @@ const CASES: readonly ErrorCase[] = [
     error: new AuditUnavailable("x"),
     code: "AUDIT_UNAVAILABLE",
     httpStatus: 503,
+  },
+  {
+    label: "AlreadyExecuted",
+    error: new AlreadyExecuted("x"),
+    code: "ALREADY_EXECUTED",
+    httpStatus: 409,
   },
   { label: "Unauthorized", error: new Unauthorized("x"), code: "UNAUTHORIZED", httpStatus: 401 },
   { label: "Forbidden", error: new Forbidden("x"), code: "FORBIDDEN", httpStatus: 403 },

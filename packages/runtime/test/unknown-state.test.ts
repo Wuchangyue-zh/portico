@@ -141,7 +141,7 @@ describe("16.3 前置核查：未知 state 必须 fail-closed", () => {
     const label = leaseExpired ? "租约已过期" : "租约仍在";
 
     it(`${label} + 未知 state：返回 UpstreamUnavailable，不调适配器`, async () => {
-      const store = new UnknownStateStore({ state: "resolved_executed", leaseExpired });
+      const store = new UnknownStateStore({ state: "future_state_from_v4", leaseExpired });
       const { gateway, adapter } = makeGateway(store);
       const actor = actorFor(makeIdp(), "U-1001");
 
@@ -159,7 +159,7 @@ describe("16.3 前置核查：未知 state 必须 fail-closed", () => {
   }
 
   it("未知 state 的错误里不能带 retryable（否则会诱导调用方重试）", async () => {
-    const store = new UnknownStateStore({ state: "resolved_executed", leaseExpired: true });
+    const store = new UnknownStateStore({ state: "future_state_from_v4", leaseExpired: true });
     const { gateway } = makeGateway(store);
     const actor = actorFor(makeIdp(), "U-1001");
 
@@ -172,7 +172,7 @@ describe("16.3 前置核查：未知 state 必须 fail-closed", () => {
   });
 
   it("任何不认识的字符串都走同一条 fail-closed 分支", async () => {
-    for (const state of ["resolved_executed", "something_new", "", "SUCCEEDED"]) {
+    for (const state of ["future_state_from_v4", "something_new", "", "SUCCEEDED"]) {
       const store = new UnknownStateStore({ state, leaseExpired: false });
       const { gateway, adapter } = makeGateway(store);
       const actor = actorFor(makeIdp(), "U-1001");
@@ -303,14 +303,15 @@ class MemoryIdempotencyStoreForTest {
 
 describe("parseIdempotencyState：收窄层本身", () => {
   it("认识的三个状态原样返回", () => {
-    for (const state of ["in_progress", "succeeded", "uncertain"]) {
+    // resolved_executed 自 0003 起也是已知状态（它有自己的分支）
+    for (const state of ["in_progress", "succeeded", "uncertain", "resolved_executed"]) {
       expect(parseIdempotencyState(state)).toBe(state);
       expect(isKnownIdempotencyState(state)).toBe(true);
     }
   });
 
   it("不认识的字符串收窄成哨兵 unknown（不退回 in_progress）", () => {
-    for (const raw of ["resolved_executed", "", "SUCCEEDED", "unknown", "In_Progress"]) {
+    for (const raw of ["future_state_from_v4", "", "SUCCEEDED", "unknown", "In_Progress"]) {
       expect(parseIdempotencyState(raw), raw).toBe("unknown");
       expect(isKnownIdempotencyState(raw), raw).toBe(false);
     }

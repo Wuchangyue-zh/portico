@@ -8,6 +8,7 @@ export * from "./checksum.ts";
 export * from "./migrate.ts";
 export * from "./audit.ts";
 export * from "./idempotency.ts";
+export * from "./reconcile.ts";
 export * from "./retention.ts";
 export * from "./config.ts";
 
