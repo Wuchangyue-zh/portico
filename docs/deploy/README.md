@@ -207,6 +207,26 @@ docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
 `.dockerignore` 排除了宿主机的 `node_modules`，否则会覆盖容器内的安装结果。
 CI 只验证到 initialize；带身份的 `tools/call` 由 `pnpm smoke:mcp` 覆盖，它不在容器内运行。
 
+## 4.0 认证模式
+
+用 `PORTICO_AUTH_MODE` 选择一种认证模式，一次只能启用一种。详见 `docs/Portico-认证设计-2026-12-01.md`。
+
+| 模式 | 用途 | 需要的配置 |
+|---|---|---|
+| `obot` | 前面有 Obot 网关 | `PORTICO_GATEWAY_SECRET`（至少 16 位） |
+| `dev-token` | 本地开发和演示，**生产环境下拒绝启动** | `PORTICO_DEV_TOKENS` |
+| `assertion` | 钉钉、企业微信机器人签发的身份断言 | 开发中 |
+
+没设 `PORTICO_AUTH_MODE`、但设了 `PORTICO_GATEWAY_SECRET` 时，按 `obot` 模式运行，现有部署不用改配置。两项都没设时拒绝启动。
+
+本地用 dev-token 模式启动的示例：
+```powershell
+$env:PORTICO_AUTH_MODE="dev-token"
+$env:PORTICO_DEV_TOKENS='{"dev-token-south-000001":{"sub":"U-1001","name":"华南销售","groups":["portico-sales-south"]}}'
+node --env-file-if-exists=.env scripts/mcp-server.ts
+```
+调用时带上 `Authorization: [REDACTED_TOKEN]`。这个模式只认令牌，请求里的 `x-obot-*` 头会被忽略。
+
 ## 4.1 数据库与升级顺序
 
 审计与幂等记录写入 PostgreSQL（设计见 `docs/Portico-持久化设计-2026-11-30.md`）。

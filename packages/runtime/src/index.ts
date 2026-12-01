@@ -22,6 +22,11 @@ export * from "./reconcile.ts";
 // Obot 归属头与身份桥（对应 mcp_adapter/attribution.py）
 export * from "./integrations/obot.ts";
 
+// 认证模式（认证设计 §3）：接口、dev-token、模式选择。secret.ts 经 mcp/server.ts 导出
+export * from "./auth/authenticator.ts";
+export * from "./auth/dev-token.ts";
+export * from "./auth/factory.ts";
+
 // MCP 服务（对应 mcp_adapter/server.py）：server 组装、HTTP 层、启动入口
 export * from "./mcp/server.ts";
 export * from "./mcp/http.ts";

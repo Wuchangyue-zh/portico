@@ -24,6 +24,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 // 走 index 会形成循环初始化（WATCHED_HEADERS 在 http 里读到 undefined）。
 import { Unauthorized } from "../errors.ts";
 import { Actor } from "../identity.ts";
+import type { AuthenticatedCaller, Authenticator, PrecheckResult } from "../auth/authenticator.ts";
+import { assertGatewaySecret } from "../auth/secret.ts";
 
 export const HDR_USER_ID = "x-obot-user-id";
 export const HDR_USER_NAME = "x-obot-user-name";
@@ -311,10 +313,19 @@ export class IdentityBridge {
   }
 
   resolve(attribution: CallerAttribution): Actor {
+    return this.resolveCaller({
+      subjectId: attribution.obotUserId,
+      displayName: attribution.userName !== "" ? attribution.userName : attribution.obotUserId,
+      groups: attribution.groups,
+    });
+  }
+
+  /** 与认证模式无关的那一半：调用人 + 组 → Actor（认证设计 §5）。 */
+  resolveCaller(caller: AuthenticatedCaller): Actor {
     const permissions = new Set<string>();
     const scope: Record<string, Set<string>> = Object.create(null) as Record<string, Set<string>>;
 
-    for (const group of attribution.groups) {
+    for (const group of caller.groups) {
       const policy = this.#groupPolicies.get(group);
       if (policy === undefined) {
         continue; // 未知组不给任何权限
@@ -335,19 +346,66 @@ export class IdentityBridge {
     // 关键：只有组里已声明 customer_owner 这个维度时才收紧为本人；
     // 若没有任何组授予该维度，就保持缺失——绝不能因为"是本人"就凭空补一个范围出来。
     if (Object.hasOwn(scope, "customer_owner")) {
-      scope["customer_owner"] = new Set([attribution.obotUserId]);
+      scope["customer_owner"] = new Set([caller.subjectId]);
     }
 
     return new Actor({
-      subjectId: attribution.obotUserId,
-      displayName: attribution.userName !== "" ? attribution.userName : attribution.obotUserId,
+      subjectId: caller.subjectId,
+      displayName: caller.displayName,
       orgId: this.#orgId,
-      roles: attribution.groups,
+      roles: caller.groups,
       permissions,
       scope: Object.fromEntries(
         Object.entries(scope).filter(([, values]) => values.size > 0),
       ),
     });
+  }
+}
+
+/**
+ * `obot` 模式（认证设计 §3）：信任 Obot 注入的 x-obot-* 头，前提是带对了共享密钥。
+ *
+ * 行为与认证接口抽出之前**完全一致**：precheck 只验密钥（D-33），归属头在工具调用时
+ * 由 {@link CallerAttribution.fromHeaders} 解析。
+ */
+export class ObotAuthenticator implements Authenticator {
+  readonly mode = "obot" as const;
+  readonly watchedHeaders: readonly string[] = WATCHED_HEADERS;
+  readonly #gatewaySecret: string;
+
+  constructor(gatewaySecret: string) {
+    assertGatewaySecret(gatewaySecret);
+    this.#gatewaySecret = gatewaySecret;
+  }
+
+  /** 供 PorticoMcpApp 的同步接口 actorFromHeaders 使用。 */
+  attributionFromHeaders(headers: HeaderBag): CallerAttribution {
+    return CallerAttribution.fromHeaders(headers, { gatewaySecret: this.#gatewaySecret });
+  }
+
+  precheck(header: (name: string) => string): Promise<PrecheckResult> {
+    const presented = header(HDR_GATEWAY_SECRET);
+    if (presented === "" || !secretMatches(presented, this.#gatewaySecret)) {
+      return Promise.resolve({
+        ok: false,
+        reason: presented === "" ? "missing_gateway_secret" : "bad_gateway_secret",
+        message: "未认证：缺少或错误的网关证明头",
+      });
+    }
+    return Promise.resolve({ ok: true });
+  }
+
+  authenticate(headers: HeaderBag): Promise<AuthenticatedCaller> {
+    try {
+      const attribution = this.attributionFromHeaders(headers);
+      return Promise.resolve({
+        subjectId: attribution.obotUserId,
+        displayName: attribution.userName !== "" ? attribution.userName : attribution.obotUserId,
+        groups: attribution.groups,
+      });
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Unauthorized("未认证"));
+    }
   }
 }
 

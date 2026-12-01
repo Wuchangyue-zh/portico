@@ -16,8 +16,9 @@ import {
   IdentityBridge,
   LocalGateway,
   PorticoMcpApp,
+  createAuthenticator,
 } from "@portico/runtime";
-import type { AuditSink, IdempotencyStore } from "@portico/runtime";
+import type { AuditSink, AuthConfig, IdempotencyStore } from "@portico/runtime";
 import { loadContracts } from "@portico/contract";
 
 import { dirname, join, resolve } from "node:path";
@@ -55,7 +56,10 @@ export function buildGroupPolicies(): Record<string, GroupPolicy> {
 }
 
 export interface DemoAppOptions {
-  readonly gatewaySecret: string;
+  /** obot 模式的网关共享密钥。给了 `auth` 时忽略。 */
+  readonly gatewaySecret?: string;
+  /** 认证配置（obot / dev-token）。优先于 gatewaySecret。 */
+  readonly auth?: AuthConfig;
   readonly orgId?: string;
   /**
    * 审计与幂等的落点。缺省是内存实现（单机演示、单元测试）。
@@ -98,11 +102,16 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
     orgId: options.orgId ?? "org-demo",
   });
 
+  const credentials =
+    options.auth !== undefined
+      ? { authenticator: createAuthenticator(options.auth) }
+      : { gatewaySecret: options.gatewaySecret ?? "" };
+
   return new PorticoMcpApp({
     gateway,
     registry,
     bridge,
-    gatewaySecret: options.gatewaySecret,
+    ...credentials,
     orgId: options.orgId ?? "org-demo",
   });
 }
