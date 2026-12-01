@@ -7,6 +7,7 @@
  */
 export {
   ERROR_CODES,
+  AlreadyExecuted,
   AuditUnavailable,
   Forbidden,
   IdempotencyConflict,

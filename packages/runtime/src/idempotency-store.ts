@@ -26,13 +26,21 @@
  * 唯一正确的处置是 fail-closed：拒绝本次调用，返回 `UpstreamUnavailable`，
  * 既不执行适配器，也不改写记录。
  */
-export type IdempotencyState = "in_progress" | "succeeded" | "uncertain" | "unknown";
+export type IdempotencyState =
+  | "in_progress"
+  | "succeeded"
+  | "uncertain"
+  /** 人工核对确认"上游已执行"（§16.3）。终态，重放返回 ALREADY_EXECUTED。 */
+  | "resolved_executed"
+  /** 哨兵：库里有、但代码不认识的状态。见下方说明。 */
+  | "unknown";
 
 /** 代码认识的状态（不含哨兵）。写入路径只接受这几个。 */
 export const KNOWN_IDEMPOTENCY_STATES: ReadonlySet<string> = new Set([
   "in_progress",
   "succeeded",
   "uncertain",
+  "resolved_executed",
 ]);
 
 /**

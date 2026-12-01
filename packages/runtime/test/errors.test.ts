@@ -17,6 +17,7 @@ import { REPO_ROOT } from "./fixtures.ts";
 /** runtime 必须逐一重新导出的名字（与 contract/src/errors.ts 的导出清单一致）。 */
 const ERROR_EXPORTS = [
   "ERROR_CODES",
+  "AlreadyExecuted",
   "AuditUnavailable",
   "Forbidden",
   "IdempotencyConflict",
