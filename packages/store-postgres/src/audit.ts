@@ -8,8 +8,20 @@
  */
 import { AuditEvent, clampReasonDetail, newAuditEventId } from "@portico/runtime";
 import type { AuditQuery, AuditRecordInput, AuditSink } from "@portico/runtime";
+import type { PoolClient } from "pg";
 
 import type { StorePool } from "./pool.ts";
+
+/**
+ * 只要能 query 的东西：`PoolClient`、`StorePool` 包装或任何等价实现。
+ *
+ * 单独声明而不是 `Pick<PoolClient, "query">`：pg 的 `query` 有多个重载，
+ * `Pick` 只会保留最后一个，`StorePool` 的窄签名反而对不上。
+ */
+export interface Queryable {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 与 pg 的重载签名对齐
+  query(...args: any[]): Promise<any>;
+}
 
 interface AuditRow {
   readonly event_id: string;
@@ -68,6 +80,58 @@ const SELECT_COLUMNS = `event_id, occurred_at, org_id, actor_id, capability_id,
   capability_version, operation, phase, resource_id, decision, reason, reason_code,
   reason_detail, trace_id, result_status, latency_ms, retention_until`;
 
+/**
+ * 用**给定连接**写一条审计（B-2 / §17）。
+ *
+ * 独立成模块级函数而不是只做类方法：人工核对的 resolve 必须把"改幂等记录"
+ * 与"写审计"放进同一个事务，而那时调用方手里只有一条 `PoolClient`，
+ * 没有 `StorePool`。原来的实现让它走 `pool.query` 取新连接，
+ * BEGIN/ROLLBACK 什么也围不住。
+ */
+export async function insertAuditRow(
+  client: Queryable,
+  input: AuditRecordInput,
+): Promise<AuditEvent> {
+  const occurredAt = input.occurredAt ?? new Date();
+  const eventId = newAuditEventId();
+
+  const result = (await client.query(
+    `INSERT INTO audit_events (
+       event_id, occurred_at, org_id, actor_id, capability_id, capability_version,
+       operation, phase, resource_id, decision, reason, reason_code, reason_detail,
+       trace_id, result_status, latency_ms, retention_until
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     RETURNING ${SELECT_COLUMNS}`,
+    [
+      eventId,
+      occurredAt,
+      input.orgId,
+      input.actorId,
+      input.capabilityId,
+      input.capabilityVersion ?? null,
+      input.operation,
+      input.phase,
+      input.resourceId ?? null,
+      input.decision,
+      // reason 列保留但废弃：= reasonDetail ?? reasonCode，与内存实现一致
+      input.reason ?? clampReasonDetail(input.reasonDetail) ?? input.reasonCode,
+      input.reasonCode,
+      clampReasonDetail(input.reasonDetail) ?? null,
+      input.traceId,
+      input.resultStatus,
+      input.latencyMs ?? 0,
+      input.retentionUntil ?? null,
+    ],
+  )) as { rows: AuditRow[] };
+
+  const row = result.rows[0];
+  if (row === undefined) {
+    // 没有 RETURNING 行说明写入没有生效；绝不能当成功
+    throw new Error("审计写入没有返回行");
+  }
+  return toEvent(row);
+}
+
 export class PostgresAuditSink implements AuditSink {
   /**
    * 审计事件 ID。`event_id` 是主键，必须真的唯一——旧写法只有约 4 个 base36
@@ -84,44 +148,12 @@ export class PostgresAuditSink implements AuditSink {
   }
 
   async record(input: AuditRecordInput): Promise<AuditEvent> {
-    const occurredAt = input.occurredAt ?? new Date();
-    const eventId = PostgresAuditSink.newEventId();
+    return insertAuditRow(this.#pool, input);
+  }
 
-    const result = await this.#pool.query<AuditRow>(
-      `INSERT INTO audit_events (
-         event_id, occurred_at, org_id, actor_id, capability_id, capability_version,
-         operation, phase, resource_id, decision, reason, reason_code, reason_detail,
-         trace_id, result_status, latency_ms, retention_until
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-       RETURNING ${SELECT_COLUMNS}`,
-      [
-        eventId,
-        occurredAt,
-        input.orgId,
-        input.actorId,
-        input.capabilityId,
-        input.capabilityVersion ?? null,
-        input.operation,
-        input.phase,
-        input.resourceId ?? null,
-        input.decision,
-        // reason 列保留但废弃：= reasonDetail ?? reasonCode，与内存实现一致
-        input.reason ?? clampReasonDetail(input.reasonDetail) ?? input.reasonCode,
-        input.reasonCode,
-        clampReasonDetail(input.reasonDetail) ?? null,
-        input.traceId,
-        input.resultStatus,
-        input.latencyMs ?? 0,
-        input.retentionUntil ?? null,
-      ],
-    );
-
-    const row = result.rows[0];
-    if (row === undefined) {
-      // 没有 RETURNING 行说明写入没有生效；绝不能当成功
-      throw new Error("审计写入没有返回行");
-    }
-    return toEvent(row);
+  /** 用调用方给的连接写审计（B-2）。事务内的写入必须走这条。 */
+  async recordWith(client: PoolClient, input: AuditRecordInput): Promise<AuditEvent> {
+    return insertAuditRow(client, input);
   }
 
   async findByTrace(traceId: string): Promise<AuditEvent[]> {
@@ -163,5 +195,3 @@ export class PostgresAuditSink implements AuditSink {
     return result.rows.map(toEvent);
   }
 }
-
-

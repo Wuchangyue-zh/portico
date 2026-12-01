@@ -11,11 +11,12 @@
  * 退出码：0 正常；1 配置或执行错误；2 check 发现超阈值记录。
  */
 import {
-  PostgresAuditSink,
   PostgresReconcileStore,
   StorePool,
   redactConnectionError,
 } from "./index.ts";
+import os from "node:os";
+
 import { reconcileList, reconcileResolve } from "@portico/runtime";
 
 
@@ -157,11 +158,12 @@ async function main(): Promise<number> {
 
       const result = await reconcileResolve({
         store: new PostgresReconcileStore(pool),
-        audit: new PostgresAuditSink(pool),
         scope: { orgId, actorId, capabilityId, idempotencyKey },
         as: verdict,
         by,
         note,
+        // M-7①：记录实际执行 CLI 的操作系统用户
+        osUser: os.userInfo().username,
       });
 
       if (!result.applied) {
