@@ -9,7 +9,7 @@
  * 插入成功 → `claimed`；没有返回行 → 说明别人先占了，再 SELECT 一次把记录读出来。
  * 不能先 SELECT 再 INSERT：两个请求会同时看到"不存在"，然后其中一个撞主键报错。
  */
-import { parseIdempotencyState } from "@portico/runtime";
+import { ClaimRaceError, parseIdempotencyState } from "@portico/runtime";
 import type {
   ClaimInput,
   ClaimResult,
@@ -106,9 +106,9 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
     // release，而 release 只会由占位成功的那个请求调用）。
     const existing = await this.get(input.scope);
     if (existing === null) {
-      // 极端情况：刚被判为冲突，读的时候已经被 release 掉了。按"没抢到"处理，
-      // 让网关把这次调用当成冲突返回，而不是悄悄执行第二次。
-      throw new Error("幂等占位冲突但记录已不存在，请重试");
+      // S-2（§17）：冲突之后读不到记录 = 占位者刚好 release 了，这是可重试的
+      // 竞态，抛专用错误让网关只对这一种情况重试。
+      throw new ClaimRaceError();
     }
     return { kind: "existing", record: existing };
   }

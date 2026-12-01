@@ -78,7 +78,7 @@ class TestStore implements ReconcileStore {
     const snapshot = new Map(this.records);
     const auditSnapshot = this.audits.length;
     const tx: ReconcileTx = {
-      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+       
       deleteUncertain: (scope: IdempotencyScope): Promise<boolean> => {
         if (this.failUpdate) {
           throw new Error("delete 失败");
@@ -91,7 +91,7 @@ class TestStore implements ReconcileStore {
         this.records.delete(key);
         return Promise.resolve(true);
       },
-      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+       
       markResolvedExecuted: (scope: IdempotencyScope, ttlMs: number): Promise<boolean> => {
         if (this.failUpdate) {
           throw new Error("update 失败");
@@ -112,7 +112,7 @@ class TestStore implements ReconcileStore {
         });
         return Promise.resolve(true);
       },
-      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+       
       recordAudit: (input: AuditRecordInput): Promise<void> => {
         if (this.failAudit) {
           return Promise.reject(new Error("审计写失败"));

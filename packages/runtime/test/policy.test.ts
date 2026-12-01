@@ -65,10 +65,13 @@ describe("policy.authorize", () => {
     const decision = authorize(actor, erpContract(), { ...NOV_RANGE, region: "north-china" });
 
     expect(decision.allowed).toBe(false);
-    // Python 用 sorted(requested - allowed) 与 sorted(allowed) 的 repr 拼原因
+    // M-1（§17）：reason 只说"哪个维度越界"，**不写入参取值**——
+    // policy 跑在 validateInput 之前，那些值是模型原样给的、未经校验，
+    // 却会被原样写进审计并回给调用方。
     expect(decision.reason).toContain("超出授权范围");
-    expect(decision.reason).toContain("north-china");
-    expect(decision.reason).toContain("south-china");
+    expect(decision.reason).toContain("region");
+    expect(decision.reason).not.toContain("north-china");
+    expect(decision.reason).not.toContain("south-china");
   });
 
   it("允许时带上各维度的范围（供适配器做第二层过滤）", () => {

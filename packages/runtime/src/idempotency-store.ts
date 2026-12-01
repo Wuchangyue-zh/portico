@@ -18,6 +18,24 @@
  */
 
 /**
+ * 占位竞态专用的错误（§17 S-2）。
+ *
+ * 语义很窄：`claim` 撞到唯一约束（说明别人先占了），但**紧接着重读时记录已经
+ * 不存在**（说明占位者刚好 release 了）。这不是错误状态，只是刚好错开，
+ * 重新 claim 几乎一定成功。
+ *
+ * 网关**只**对这个错误重试。其余 claim 异常（连接失败、语句超时、权限问题）
+ * 一律直接 fail-closed —— 原来对任何异常都重试 3 次，会把一次数据库故障
+ * 放大成 4 次尝试。
+ */
+export class ClaimRaceError extends Error {
+  constructor(message = "幂等占位冲突，但记录已被释放") {
+    super(message);
+    this.name = "ClaimRaceError";
+  }
+}
+
+/**
  * 幂等记录的四种状态里，`unknown` 是一个**哨兵**：它表示"库里有这个记录，
  * 但当前代码不认识它的状态"（例如库先迁移到新版本、加进了 `resolved_executed`，
  * 而进程还是旧代码）。

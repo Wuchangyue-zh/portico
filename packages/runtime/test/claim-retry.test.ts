@@ -15,6 +15,7 @@ import {
   AdapterRegistry,
   CLAIM_RETRY_LIMIT,
   CapabilityRegistry,
+  ClaimRaceError,
   ExecutionContext,
   LocalGateway,
   MemoryAuditSink,
@@ -61,7 +62,7 @@ class RacyStore implements IdempotencyStore {
   async claim(input: ClaimInput): Promise<ClaimResult> {
     this.claims += 1;
     if (this.claims <= this.#conflicts) {
-      throw new Error("幂等占位冲突但记录已不存在");
+      throw new ClaimRaceError();
     }
     return this.#inner.claim(input);
   }
@@ -80,6 +81,38 @@ class RacyStore implements IdempotencyStore {
 
   get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {
     return this.#inner.get(scope);
+  }
+}
+
+/** 每次 claim 都抛同一个错误。 */
+class FailingStore implements IdempotencyStore {
+  readonly #error: Error;
+  claims = 0;
+
+  constructor(error: Error) {
+    this.#error = error;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async claim(): Promise<ClaimResult> {
+    this.claims += 1;
+    throw this.#error;
+  }
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async complete(): Promise<boolean> {
+    return false;
+  }
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async release(): Promise<boolean> {
+    return false;
+  }
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async markUncertain(): Promise<boolean> {
+    return false;
+  }
+  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+  async get(): Promise<IdempotencyRecord | null> {
+    return null;
   }
 }
 
@@ -147,6 +180,24 @@ describe("§16.4 S-2：占位冲突后记录已被释放", () => {
       .catch(() => undefined);
 
     expect(store.claims).toBe(CLAIM_RETRY_LIMIT + 1);
+  });
+
+  it("S-2：claim 抛普通错误时不重试，直接 fail-closed", async () => {
+    // §17 S-2：只对"冲突且记录不存在"的竞态重试。连接失败、语句超时等
+    // 真故障重试只会放大问题。
+    const store = new FailingStore(new Error("connection terminated unexpectedly"));
+    const { gateway, adapter } = makeGateway(store);
+    const actor = actorFor(makeIdp(), "U-1001");
+
+    const error = await gateway
+      .invoke(actor, CRM_ID, NOTE, { idempotencyKey: "plain-error" })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect((error as UpstreamUnavailable).details["retryable"]).toBe(false);
+    // 只尝试了一次
+    expect(store.claims).toBe(1);
+    expect(adapter.calls).toBe(0);
   });
 
   it("失败的文案不再说成「幂等记录写入失败」（那是误导）", async () => {

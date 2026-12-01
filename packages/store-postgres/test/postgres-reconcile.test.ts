@@ -107,7 +107,7 @@ maybeDescribe("PG 版 reconcile（临时 schema）", () => {
       await client.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
     });
     await pool.close();
-    // eslint-disable-next-line no-console -- 汇报里要确认临时 schema 已清理
+     
     console.log(`[db] 已删除临时 schema ${SCHEMA}`);
   }, 60_000);
 
