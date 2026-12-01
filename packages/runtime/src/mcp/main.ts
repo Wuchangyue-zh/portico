@@ -85,29 +85,45 @@ export async function main(options: MainOptions): Promise<number> {
   // 默认写 stderr：stdout 留给将来的 stdio 传输（那是协议通道）。
   const log = options.log ?? stderrLogger;
 
+  // 第 9 轮复核：启动失败的每条早退路径都要关掉 closeExtra。
+  // 原来只在收到信号时才关，配置有误时直接 return 1——数据库连接池还开着，
+  // 进程就一直挂着不退出，编排系统看不到退出码 1，"配置错误立即失败"落了空。
+  const failStartup = async (message: string): Promise<number> => {
+    console.error(message);
+    try {
+      await options.closeExtra?.();
+    } catch {
+      // 关闭失败不改变结论：这次启动本来就失败了
+    }
+    return 1;
+  };
+
   let config: McpServerConfig;
   try {
     config = readConfigFromEnv(env);
   } catch (error) {
-    const message = error instanceof PorticoError ? error.message : String(error);
-    console.error(message);
-    return 1;
+    return failStartup(error instanceof PorticoError ? error.message : String(error));
   }
 
   let app: PorticoMcpApp;
   try {
     app = options.buildApp(config);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    return 1;
+    return failStartup(error instanceof Error ? error.message : String(error));
   }
 
-  const running = await startMcpServer({
-    app,
-    config,
-    logger: log,
-    ...(options.port === undefined ? {} : { port: options.port }),
-  });
+  let running: RunningMcpServer;
+  try {
+    running = await startMcpServer({
+      app,
+      config,
+      logger: log,
+      ...(options.port === undefined ? {} : { port: options.port }),
+    });
+  } catch (error) {
+    // 例如端口被占用（EADDRINUSE）
+    return failStartup(`MCP 服务启动失败：${error instanceof Error ? error.message : String(error)}`);
+  }
   log(`portico MCP 服务已启动：${running.url}（org=${app.orgId}）`);
 
   // 收到信号后优雅关闭。Linux 上两个信号都可用；Windows 上只有 SIGINT 会送到，

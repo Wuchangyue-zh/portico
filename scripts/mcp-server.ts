@@ -10,7 +10,7 @@
  *   - 有 → 连上后检查迁移是否最新、账号是不是超级用户；
  *   - 任何一项不通过（生产环境缺连接串、迁移没跑、生产环境用超级用户）→ 退出码 1。
  */
-import { main } from "@portico/runtime";
+import { PorticoError, main, readConfigFromEnv } from "@portico/runtime";
 import { createDemoApp } from "@portico/mock-legacy";
 import { openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
 
@@ -18,21 +18,37 @@ const log = (message: string): void => {
   console.error(message);
 };
 
-let stores;
+// 第 9 轮复核：先校验不需要连库的配置（密钥、地址、端口）。
+// 配置本身有误时根本不该去碰数据库——既省掉一次连接，也避免数据库不可达时
+// 先卡在建连超时上，把真正的原因（比如缺密钥）藏到 5 秒之后。
+let configOk = true;
 try {
-  stores = await openStoresFromEnv(process.env, { logger: log });
+  readConfigFromEnv(process.env);
 } catch (error) {
-  console.error(redactConnectionError(error, process.env["PORTICO_DATABASE_URL"]).message);
+  console.error(error instanceof PorticoError ? error.message : String(error));
   process.exitCode = 1;
-  // 顶层 await 里不能 return，用一个显式的早退块
-  stores = undefined;
+  configOk = false;
+}
+
+let stores: Awaited<ReturnType<typeof openStoresFromEnv>> | undefined;
+if (configOk) {
+  try {
+    stores = await openStoresFromEnv(process.env, { logger: log });
+  } catch (error) {
+    console.error(redactConnectionError(error, process.env["PORTICO_DATABASE_URL"]).message);
+    process.exitCode = 1;
+    // 顶层 await 里不能 return，用一个显式的早退块
+    stores = undefined;
+  }
 }
 
 if (stores !== undefined) {
-  log(`[配置] 审计与幂等落点：${stores.mode === "postgres" ? "PostgreSQL" : "内存（不持久化）"}`);
+  // 闭包里 let 的收窄会失效，先固定成 const
+  const opened = stores;
+  log(`[配置] 审计与幂等落点：${opened.mode === "postgres" ? "PostgreSQL" : "内存（不持久化）"}`);
   const exitCode = await main({
-    buildApp: (config) => createDemoApp({ ...config, stores }),
-    closeExtra: () => stores.close(),
+    buildApp: (config) => createDemoApp({ ...config, stores: opened }),
+    closeExtra: () => opened.close(),
   });
   process.exitCode = exitCode;
 }

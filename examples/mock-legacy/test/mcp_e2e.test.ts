@@ -204,6 +204,8 @@ describe("test_mcp_e2e.py", () => {
     const scriptPath = join(REPO_ROOT, "scripts", "mcp-server.ts");
     const env = { ...process.env };
     delete env["PORTICO_GATEWAY_SECRET"];
+    // 这条测"缺密钥"本身；数据库相关的情形在下一条用例里单独测
+    delete env["PORTICO_DATABASE_URL"];
     // 万一回归导致服务真的启动起来，用一个高位端口，不占用开发机上的 8099。
     // 这里不能写 "0"：D-35 起 PORTICO_PORT 只接受 1–65535（随机端口只走
     // startMcpServer({ port: 0 }) 这个参数）。写 0 会让进程在配置阶段就退出，
@@ -245,6 +247,64 @@ describe("test_mcp_e2e.py", () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("PORTICO_GATEWAY_SECRET");
   }, 15_000);
+
+  it("缺密钥时不去连数据库：即使配置的库不可达，也立刻以退出码 1 结束", async () => {
+    // 第 9 轮复核：mcp-server.ts 原来先开数据库再校验密钥，而且启动失败时不关连接池，
+    // 配置了 PORTICO_DATABASE_URL 的环境里缺密钥，进程会一直挂着不退出。
+    //
+    // 这里把库指向一个不可路由的地址（10.255.255.1）：一旦脚本还在先连库，
+    // 就会卡到建连超时（5 秒）甚至更久，下面的耗时断言就会失败。
+    const scriptPath = join(REPO_ROOT, "scripts", "mcp-server.ts");
+    const password = "NeverPrinted9";
+    const env = { ...process.env };
+    delete env["PORTICO_GATEWAY_SECRET"];
+    env["PORTICO_DATABASE_URL"] = `postgresql://u:${password}@10.255.255.1:5432/x`;
+    env["PORTICO_PORT"] = "18099";
+
+    const started = Date.now();
+    const result = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [scriptPath], { env, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        child.kill("SIGKILL");
+        reject(new Error("子进程 15 秒内没有退出——缺密钥时本应立即以退出码 1 结束"));
+      }, 15_000);
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        output += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        output += chunk.toString("utf8");
+      });
+      child.once("error", (error) => {
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("exit", (code) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code, output });
+      });
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result.code).toBe(1);
+    expect(result.output).toContain("PORTICO_GATEWAY_SECRET");
+    // 没有去连库：比建连超时（5 秒）快得多
+    expect(elapsedMs, `耗时 ${String(elapsedMs)}ms，说明还是先去连了数据库`).toBeLessThan(4_000);
+    // 无论走到哪一步，口令都不能出现在输出里
+    expect(result.output).not.toContain(password);
+  }, 20_000);
 
   it("test_mcp_tools_are_registered", async () => {
     // D-03：原用例读 FastMCP 的内部 tool manager。这里走 SDK 客户端的 tools/list。
