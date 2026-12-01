@@ -9,6 +9,7 @@
  * 插入成功 → `claimed`；没有返回行 → 说明别人先占了，再 SELECT 一次把记录读出来。
  * 不能先 SELECT 再 INSERT：两个请求会同时看到"不存在"，然后其中一个撞主键报错。
  */
+import { parseIdempotencyState } from "@portico/runtime";
 import type {
   ClaimInput,
   ClaimResult,
@@ -38,8 +39,10 @@ const COLUMNS = `org_id, actor_id, capability_id, idempotency_key, request_diges
   state, response, trace_id, created_at, locked_until, expires_at`;
 
 function toRecord(row: IdempotencyRow): IdempotencyRecord {
-  const state: IdempotencyState =
-    row.state === "succeeded" || row.state === "uncertain" ? row.state : "in_progress";
+  // 不认识的 state 收窄成哨兵 "unknown"，由网关 fail-closed 处理。
+  // 原来这里退回 "in_progress"：那会把"库里有新状态"误当成"正在执行"，
+  // 要么给出 retryable 冲突，要么在租约过期后反复重试收尾并重读（死循环）。
+  const state: IdempotencyState = parseIdempotencyState(row.state);
 
   return {
     scope: {

@@ -17,7 +17,44 @@
  * `INSERT … ON CONFLICT DO NOTHING RETURNING`。
  */
 
-export type IdempotencyState = "in_progress" | "succeeded" | "uncertain";
+/**
+ * 幂等记录的四种状态里，`unknown` 是一个**哨兵**：它表示"库里有这个记录，
+ * 但当前代码不认识它的状态"（例如库先迁移到新版本、加进了 `resolved_executed`，
+ * 而进程还是旧代码）。
+ *
+ * 它**绝不会被写回数据库**——所有收尾语句都带 `state = 'in_progress'` 条件。
+ * 唯一正确的处置是 fail-closed：拒绝本次调用，返回 `UpstreamUnavailable`，
+ * 既不执行适配器，也不改写记录。
+ */
+export type IdempotencyState = "in_progress" | "succeeded" | "uncertain" | "unknown";
+
+/** 代码认识的状态（不含哨兵）。写入路径只接受这几个。 */
+export const KNOWN_IDEMPOTENCY_STATES: ReadonlySet<string> = new Set([
+  "in_progress",
+  "succeeded",
+  "uncertain",
+]);
+
+/**
+ * 把数据库读到的原始字符串收窄成状态。
+ *
+ * 不认识的字符串一律返回 `"unknown"`，**不要**退回 `"in_progress"`：
+ * 那会把它当成"正在执行"，要么给出 retryable 冲突（诱导重试），要么在租约
+ * 过期后反复尝试收尾（0 行不生效）并重读，形成死循环。
+ */
+export function parseIdempotencyState(raw: string): IdempotencyState {
+  return KNOWN_IDEMPOTENCY_STATES.has(raw) ? (raw as IdempotencyState) : "unknown";
+}
+
+/**
+ * 这个状态是不是代码认识的那三个之一。
+ *
+ * 网关用它做 fail-closed 判断：不认识的（包括哨兵 `unknown` 和任何第三方
+ * 仓储实现返回的原始字符串）一律拒绝执行。
+ */
+export function isKnownIdempotencyState(state: string): boolean {
+  return KNOWN_IDEMPOTENCY_STATES.has(state);
+}
 
 /** 幂等记录的主键：按调用人隔离。 */
 export interface IdempotencyScope {
