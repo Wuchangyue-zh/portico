@@ -898,6 +898,12 @@ export class LocalGateway implements GatewayPort {
   ): Promise<Readonly<Record<string, unknown>>> {
     const startedAt = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // 计时器一旦触发就记下"已超时"。不能只靠 catch 里再量一次耗时：
+    // Node 的计时器可能比 performance.now() 量出来的早触发不到 1ms，此时耗时
+    // 恰好 ≤ timeoutMs，超时就会被误判成适配器自己的错误（CI 在 Node 26 上实际遇到过）。
+    // 用对象属性而不是 let：赋值发生在计时器回调里，TS 的控制流分析会把一个
+    // 未赋值的 let 收窄成 undefined，lint 的 no-unnecessary-condition 会据此报错。
+    const fired: { error: UpstreamUnavailable | undefined } = { error: undefined };
 
     const timeoutError = (): UpstreamUnavailable =>
       new UpstreamUnavailable(`适配器执行超过 ${String(timeoutMs)}ms 上限`, {
@@ -907,6 +913,10 @@ export class LocalGateway implements GatewayPort {
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         const error = timeoutError();
+        fired.error = error;
+        // abort 会同步触发适配器的 abort 监听；守规矩的适配器会因此立刻 reject，
+        // 而且它的 rejection 会先于下面这行被 Promise.race 看到。catch 里按
+        // fired.error 统一改报超时，所以谁先到都不影响结论。
         controller.abort(error);
         reject(error);
       }, timeoutMs);
@@ -926,6 +936,11 @@ export class LocalGateway implements GatewayPort {
 
       return payload;
     } catch (error) {
+      // 计时器已经触发：无论适配器以什么错误结束（包括响应 abort 而 reject），
+      // 结论都是"超时"。把适配器的原始错误报上去，会被当成内部错误或业务失败。
+      if (fired.error !== undefined) {
+        throw fired.error;
+      }
       // 失败分支同样要复核耗时：适配器往往正是因为超时才抛错（连接被掐、上游 504）。
       // 这时把它的原始错误报上去，调用方会当成业务失败去重试，而实际原因是超时。
       if (!(error instanceof UpstreamUnavailable) && performance.now() - startedAt > timeoutMs) {

@@ -6,7 +6,7 @@
  */
 import { join } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { CapabilityContract, loadContract } from "@portico/contract";
 
@@ -165,6 +165,59 @@ describe("D-02 超时中止", () => {
     expect(last?.resultStatus).toBe("failed");
     expect(last?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
     expect(last?.traceId).toMatch(/^trc_[0-9a-f]{16}$/);
+  });
+});
+
+describe("超时与守规矩的适配器", () => {
+  /** 收到 abort 就立刻以普通 Error 结束：这是适配器"该做的事"。 */
+  class AbortingAdapter implements Adapter {
+    readonly ref = ERP_REF;
+    calls = 0;
+
+    execute(ctx: ExecutionContext): Promise<Record<string, unknown>> {
+      this.calls += 1;
+      return new Promise((_resolve, reject) => {
+        ctx.signal.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("适配器响应 abort 而中止"));
+          },
+          { once: true },
+        );
+      });
+    }
+  }
+
+  it("计时器比 performance.now() 量出的耗时早触发时，仍然报超时而不是适配器的原始错误", async () => {
+    // CI（Node 26）上实际出现过：计时器触发时 performance.now() 量出的耗时恰好 ≤ 上限，
+    // 而适配器因 abort 抛出的普通 Error 先被 Promise.race 看到，于是超时被报成 INTERNAL。
+    // 这里把 performance.now() 冻住，让"耗时复核"永远认为没超时，确定性地复现那个时序。
+    const directory = makeDirectory();
+    const idp = makeIdp(directory);
+    const actor = actorFor(idp, "U-1001");
+    const adapter = new AbortingAdapter();
+
+    const registry = new CapabilityRegistry();
+    registry.register(erpContractWithTimeout(100));
+    const adapters = new AdapterRegistry();
+    adapters.register(adapter);
+    const gateway = new LocalGateway(registry, adapters, new Auditor());
+
+    const frozen = performance.now();
+    const spy = vi.spyOn(performance, "now").mockReturnValue(frozen);
+    let error: unknown;
+    try {
+      error = await gateway.invoke(actor, "erp.order.search", NOV_RANGE).catch((cause: unknown) => cause);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(adapter.calls).toBe(1);
+    expect(error).toBeInstanceOf(UpstreamUnavailable);
+    expect((error as Error).message).toContain("上限");
+    expect((error as Error).message).not.toContain("响应 abort");
+    const last = memoryEvents(gateway.auditor).at(-1);
+    expect(last?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
   });
 });
 
