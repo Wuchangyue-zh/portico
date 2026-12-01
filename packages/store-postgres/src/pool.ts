@@ -257,18 +257,49 @@ export class StorePool {
 }
 
 /**
- * 当前账号是不是 schema 下任一表的属主（§16.5 / S-7）。
+ * 当前账号是不是 portico schema 下任一对象的属主，或者**是属主的成员**（§16.5 / S-7）。
  *
- * 属主可以 `ALTER TABLE … DISABLE TRIGGER`，审计"只能追加"就形同虚设。
- * 生产环境必须用非属主的受限角色连接。
+ * 属主可以 `ALTER TABLE … DISABLE TRIGGER`、`ALTER SCHEMA …`、`CREATE OR REPLACE
+ * FUNCTION`，审计"只能追加"就形同虚设。生产环境必须用与这些属主无成员关系的
+ * 受限角色连接。
+ *
+ * M-5（§17）：原来只比 `pg_tables.tableowner = current_user`，漏掉三种情况：
+ *   - 通过角色成员关系间接拿到属主权限（`GRANT portico_owner TO portico_app`）；
+ *   - schema 本身的属主（能 DROP/CREATE 对象、改 search_path 相关权限）；
+ *   - `purge_expired` 与 `audit_events_immutable` 的属主（能改清理逻辑、能删触发器）。
+ * 三项都用 `pg_has_role(current_user, owner, 'MEMBER')` 判断：直接属主天然是
+ * MEMBER，间接成员也算——这正是要挡的。
+ *
+ * 注意：超级用户是所有角色的成员，所以超级用户连接下这里恒为 true。
+ * 生产环境超级用户在校验更早的步骤就被拒绝了，开发环境只是告警。
  */
-export async function isTableOwner(pool: StorePool): Promise<boolean> {
+export async function isObjectOwner(pool: StorePool): Promise<boolean> {
   const result = await pool.query<{ owned: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1
-         FROM pg_tables t
-         JOIN pg_roles r ON r.rolname = current_user
-        WHERE t.schemaname = $1 AND t.tableowner = r.rolname
+    `SELECT (
+       EXISTS (
+         SELECT 1
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1
+            AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+            AND pg_has_role(current_user, c.relowner, 'MEMBER')
+       )
+       OR COALESCE(
+            pg_has_role(
+              current_user,
+              (SELECT nspowner FROM pg_namespace WHERE nspname = $1),
+              'MEMBER'
+            ),
+            false
+          )
+       OR EXISTS (
+         SELECT 1
+           FROM pg_proc p
+           JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = $1
+            AND p.proname IN ('purge_expired', 'audit_events_immutable')
+            AND pg_has_role(current_user, p.proowner, 'MEMBER')
+       )
      ) AS owned`,
     [pool.schema],
   );

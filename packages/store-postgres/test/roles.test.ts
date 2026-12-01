@@ -15,7 +15,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import pg from "pg";
 
-import { StorePool, migrate } from "../src/index.ts";
+import { PostgresReconcileStore, StorePool, isObjectOwner, migrate } from "../src/index.ts";
+import { reconcileResolve } from "@portico/runtime";
 
 const DSN = process.env["PORTICO_TEST_DATABASE_URL"] ?? "";
 const ENABLED = process.env["PORTICO_ROLE_TESTS"] === "1" && DSN !== "";
@@ -215,6 +216,159 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
     );
     expect((acl.rows[0]?.proacl ?? []).join(",")).not.toMatch(/(^|,)=X\//);
   });
+
+  // ---- §17 M-6 ----
+
+  it("M-6：maint 能完成一次 resolve（executed 与 not-executed 两种结论）", async () => {
+    const executedScope = {
+      orgId: "org-demo",
+      actorId: "U-9001",
+      capabilityId: "crm.customer.update_note",
+      idempotencyKey: "m6-executed",
+    };
+    const deletedScope = { ...executedScope, idempotencyKey: "m6-deleted" };
+
+    for (const scope of [executedScope, deletedScope]) {
+      await admin.query(
+        `INSERT INTO ${SCHEMA}.idempotency_records
+           (org_id, actor_id, capability_id, idempotency_key, request_digest, state,
+            trace_id, locked_until, expires_at)
+         VALUES ($1, $2, $3, $4, 'digest-m6', 'uncertain', 'trc_m6', now(), now() + interval '1 day')`,
+        [scope.orgId, scope.actorId, scope.capabilityId, scope.idempotencyKey],
+      );
+    }
+
+    const parsed = new URL(DSN);
+    parsed.username = MAINT;
+    parsed.password = MAINT_PASSWORD;
+    const pool = new StorePool({ connectionString: parsed.toString(), schema: SCHEMA, max: 1 });
+    try {
+      const store = new PostgresReconcileStore(pool);
+
+      const executed = await reconcileResolve({
+        store,
+        scope: executedScope,
+        as: "executed",
+        by: "ci-runner",
+        note: "CI：上游确认已写入",
+        osUser: "ci",
+      });
+      expect(executed.applied).toBe(true);
+
+      const deleted = await reconcileResolve({
+        store,
+        scope: deletedScope,
+        as: "not-executed",
+        by: "ci-runner",
+        note: "CI：上游确认未执行",
+        osUser: "ci",
+      });
+      expect(deleted.applied).toBe(true);
+    } finally {
+      await pool.close();
+    }
+
+    const kept = await admin.query<{ state: string; bounded: boolean }>(
+      `SELECT state, locked_until >= expires_at AS bounded
+         FROM ${SCHEMA}.idempotency_records WHERE idempotency_key = $1`,
+      [executedScope.idempotencyKey],
+    );
+    expect(kept.rows[0]?.state).toBe("resolved_executed");
+    // B-1 数据层兜底：locked_until 也被推到 expires_at，旧代码只会得到有界的 Conflict
+    expect(kept.rows[0]?.bounded).toBe(true);
+
+    const gone = await admin.query(
+      `SELECT 1 FROM ${SCHEMA}.idempotency_records WHERE idempotency_key = $1`,
+      [deletedScope.idempotencyKey],
+    );
+    expect(gone.rowCount).toBe(0);
+
+    const audits = await admin.query<{ reason_code: string; actor_id: string }>(
+      `SELECT reason_code, actor_id FROM ${SCHEMA}.audit_events
+        WHERE operation = 'reconcile' ORDER BY occurred_at`,
+    );
+    expect(audits.rows.map((row) => row.reason_code).sort()).toEqual([
+      "MANUAL_RESOLVE_EXECUTED",
+      "MANUAL_RESOLVE_NOT_EXECUTED",
+    ]);
+    expect(audits.rows.every((row) => row.actor_id === "ci-runner")).toBe(true);
+  }, 60_000);
+
+  // ---- §17 M-5 ----
+
+  it("M-5：app 对 schema、表、purge_expired、audit_events_immutable 的属主都不是 MEMBER", async () => {
+    const result = await admin.query<{
+      table_owner_member: boolean;
+      schema_owner_member: boolean;
+      function_owner_member: boolean;
+    }>(
+      `SELECT
+         EXISTS (
+           SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $2 AND c.relkind IN ('r', 'p')
+              AND pg_has_role($1, c.relowner, 'MEMBER')
+         ) AS table_owner_member,
+         COALESCE(
+           pg_has_role($1, (SELECT nspowner FROM pg_namespace WHERE nspname = $2), 'MEMBER'),
+           false
+         ) AS schema_owner_member,
+         EXISTS (
+           SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = $2 AND p.proname IN ('purge_expired', 'audit_events_immutable')
+              AND pg_has_role($1, p.proowner, 'MEMBER')
+         ) AS function_owner_member`,
+      [APP, SCHEMA],
+    );
+
+    expect(result.rows[0]).toEqual({
+      table_owner_member: false,
+      schema_owner_member: false,
+      function_owner_member: false,
+    });
+  });
+
+  it("M-5：成员关系也算属主（三个分支各自成立）", async () => {
+    const scratch = `${SCHEMA}_m5`;
+    const owner = await admin.query<{ user: string }>("SELECT current_user AS user");
+    const adminUser = owner.rows[0]?.user ?? "";
+
+    await admin.query(`CREATE SCHEMA ${scratch}`);
+    await admin.query(`GRANT ${OWNER} TO ${APP}`);
+
+    const parsed = new URL(DSN);
+    parsed.username = APP;
+    parsed.password = APP_PASSWORD;
+    const pool = new StorePool({ connectionString: parsed.toString(), schema: scratch, max: 1 });
+
+    try {
+      await expect(isObjectOwner(pool)).resolves.toBe(false);
+
+      // 分支 1：schema 本身的属主
+      await admin.query(`ALTER SCHEMA ${scratch} OWNER TO ${OWNER}`);
+      await expect(isObjectOwner(pool)).resolves.toBe(true);
+      await admin.query(`ALTER SCHEMA ${scratch} OWNER TO ${adminUser}`);
+      await expect(isObjectOwner(pool)).resolves.toBe(false);
+
+      // 分支 2：audit_events_immutable 的属主
+      await admin.query(
+        `CREATE FUNCTION ${scratch}.audit_events_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'nope'; END $$`,
+      );
+      await admin.query(`ALTER FUNCTION ${scratch}.audit_events_immutable() OWNER TO ${OWNER}`);
+      await expect(isObjectOwner(pool)).resolves.toBe(true);
+      await admin.query(`DROP FUNCTION ${scratch}.audit_events_immutable()`);
+      await expect(isObjectOwner(pool)).resolves.toBe(false);
+
+      // 分支 3：表的属主
+      await admin.query(`CREATE TABLE ${scratch}.t (id int)`);
+      await admin.query(`ALTER TABLE ${scratch}.t OWNER TO ${OWNER}`);
+      await expect(isObjectOwner(pool)).resolves.toBe(true);
+    } finally {
+      await pool.close();
+      await admin.query(`REVOKE ${OWNER} FROM ${APP}`);
+      await admin.query(`DROP SCHEMA IF EXISTS ${scratch} CASCADE`);
+    }
+  }, 60_000);
 });
 
 // 让"没开开关"这件事在输出里可见，而不是静默什么都不跑
