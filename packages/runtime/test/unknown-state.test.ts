@@ -198,24 +198,19 @@ describe("16.3 前置核查：未知 state 必须 fail-closed", () => {
 
     const store = new (class implements IdempotencyStore {
       readonly #inner = new MemoryIdempotencyStoreForTest();
-      // eslint-disable-next-line @typescript-eslint/require-await -- 委托
       async claim(input: ClaimInput): Promise<ClaimResult> {
         const first = await this.#inner.claim({ ...input, scope: input.scope });
         return first;
       }
-      // eslint-disable-next-line @typescript-eslint/require-await -- 委托
       async complete(scope: IdempotencyScope, response: unknown, traceId: string): Promise<boolean> {
         return this.#inner.complete(scope, response, traceId);
       }
-      // eslint-disable-next-line @typescript-eslint/require-await -- 委托
       async release(scope: IdempotencyScope, traceId: string): Promise<boolean> {
         return this.#inner.release(scope, traceId);
       }
-      // eslint-disable-next-line @typescript-eslint/require-await -- 委托
       async markUncertain(scope: IdempotencyScope, traceId: string): Promise<boolean> {
         return this.#inner.markUncertain(scope, traceId);
       }
-      // eslint-disable-next-line @typescript-eslint/require-await -- 委托
       async get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {
         return this.#inner.get(scope);
       }

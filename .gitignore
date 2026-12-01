@@ -33,3 +33,5 @@ coverage/
 data/
 tmp/
 .cache/
+# 一次性改写脚本（第 9 轮复核发现 .tmp-a.py 曾被误提交进 4 个提交）
+.tmp-*

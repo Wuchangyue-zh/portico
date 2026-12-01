@@ -9,7 +9,7 @@
 -- 三个角色：
 --   portico_owner  拥有 schema，执行迁移。只在 pnpm db:migrate 时使用
 --   portico_app    运行时连接用：审计只能 INSERT/SELECT，幂等记录可读写，无 DDL
---   portico_maint  只能执行 portico.purge_expired()
+--   portico_maint  运维用：执行 purge_expired(integer)，以及 db:uncertain resolve（改幂等记录 + 写审计），无 DDL
 
 \set ON_ERROR_STOP on
 
@@ -36,7 +36,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".idempotency_records TO portico
 REVOKE ALL ON :"schema".schema_migrations FROM portico_app;
 
 -- M-6（§17）：resolve 需要读、改、删幂等记录，并写 reconcile 审计。
--- 只给 portico_maint：运行时（portico_app）不该有改幂等记录的权限。
+-- 运行时（portico_app）本来就能读写幂等记录（见上），但不应该用它来做人工核对：
+-- 核对必须用 portico_maint 连接，审计里的执行人才能和运行时区分开。
 GRANT SELECT, UPDATE, DELETE ON :"schema".idempotency_records TO portico_maint;
 GRANT SELECT, INSERT ON :"schema".audit_events TO portico_maint;
 

@@ -231,19 +231,36 @@ export class StorePool {
     return this.withClient((client) => client.query<T>(text, [...values]));
   }
 
-  /** 事务：同一个 client 上 BEGIN/COMMIT，出错回滚。 */
+  /**
+   * 事务：同一个 client 上 BEGIN/COMMIT，出错回滚。
+   *
+   * 第 9 轮复核（Quick）补的两点：
+   *   - ROLLBACK 本身失败时，不能用它的错误顶掉原始错误——调用方要看到真正的失败原因；
+   *   - ROLLBACK 失败的连接处于未知事务状态，**不能放回池里**给下一个请求复用，
+   *     否则下一个请求可能跑在一个半截事务里。用 `release(error)` 让 pg-pool 销毁它。
+   */
   async transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
-    return this.withClient(async (client) => {
+    const client = await this.#pool.connect();
+    let broken: Error | undefined;
+    try {
+      await client.query(`SET search_path TO ${this.schema}, pg_catalog`);
       await client.query("BEGIN");
       try {
         const result = await run(client);
         await client.query("COMMIT");
         return result;
       } catch (error) {
-        await client.query("ROLLBACK");
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          broken =
+            rollbackError instanceof Error ? rollbackError : new Error("ROLLBACK 失败");
+        }
         throw error;
       }
-    });
+    } finally {
+      client.release(broken);
+    }
   }
 
   /** 连接探针：只验证能不能连上，不产生任何写入。 */

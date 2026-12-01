@@ -338,7 +338,10 @@ try {
   // 无论成功、失败还是超时，服务都要关掉：close 内部会 closeAllConnections，
   // 这样进程能自己退出，CI 不会留孤儿进程。
   await server.close();
-  // PG 模式的收尾在下面的 finally 之后单独做（要查完审计表再关池子）
+  // 第 9 轮复核：原注释说"PG 模式的收尾在下面单独做"，但代码里从来没关过存储。
+  // PG 模式下连接池会把进程一直挂住；超时或出错时尤其明显——CI 只能等到
+  // job 的 timeout-minutes 才失败。审计查询都在 runChecks 里，到这里已经查完了。
+  await stores.close();
 }
 
 console.log();
