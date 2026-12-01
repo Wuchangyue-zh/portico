@@ -89,7 +89,9 @@ describe("gateway 的调用顺序", () => {
     expect(error).toBeInstanceOf(Forbidden);
     // 证据要落在"是 policy 拒的"：审计 reason 必须是越权说明，而不是 schema 报错
     const last = memoryEvents(gateway.auditor).at(-1);
-    expect(last?.reason).toContain("超出授权范围");
+    // §16.2：reason 拆成 code + detail；policy 的解释进 detail
+    expect(last?.reasonCode).toBe("FORBIDDEN");
+    expect(last?.reasonDetail).toContain("超出授权范围");
     expect(last?.resultStatus).toBe("rejected");
   });
 
@@ -114,7 +116,7 @@ describe("gateway 的调用顺序", () => {
         expect(last?.resultStatus).toBe("failed");
         // 翻转自 "未找到适配器"（错误文案）：审计的 reason 现在统一记错误码，
         // 文案会随实现变化，错误码才是可查询、可聚合的字段。
-        expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
+        expect(last?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
       });
   });
 });
@@ -161,7 +163,7 @@ describe("D-02 超时中止", () => {
     const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.decision).toBe("allow");
     expect(last?.resultStatus).toBe("failed");
-    expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
+    expect(last?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
     expect(last?.traceId).toMatch(/^trc_[0-9a-f]{16}$/);
   });
 });
@@ -205,7 +207,7 @@ describe("D-11 强制 async 与耗时复核", () => {
 
     const last = memoryEvents(gateway.auditor).at(-1);
     expect(last?.resultStatus).toBe("failed");
-    expect(last?.reason).toBe("UPSTREAM_UNAVAILABLE");
+    expect(last?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
   });
 
   /** 超时之后才失败的适配器：迟到的 rejection 不能变成未处理拒绝。 */

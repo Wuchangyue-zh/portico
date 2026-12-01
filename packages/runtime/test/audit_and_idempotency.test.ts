@@ -26,7 +26,7 @@ const BASE_AUDIT: AuditRecordInput = {
   phase: "outcome",
   resourceId: "ORD-1000",
   decision: "allow",
-  reason: "ok",
+  reasonCode: "OK",
   traceId: "trc_test_1",
   resultStatus: "succeeded",
   latencyMs: 12,
@@ -50,6 +50,18 @@ describe("MemoryAuditSink", () => {
     expect(event.resultStatus).toBe("succeeded");
     expect(event.occurredAt).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
     expect(event.retentionUntil).toBeNull();
+  });
+
+  it("reason 列的兜底：不传 reason 时写成 reasonDetail ?? reasonCode", async () => {
+    const sink = new MemoryAuditSink();
+    const withDetail = await sink.record({ ...BASE_AUDIT, reasonDetail: "超出授权范围" });
+    expect(withDetail.reasonCode).toBe("OK");
+    expect(withDetail.reasonDetail).toBe("超出授权范围");
+    expect(withDetail.reason).toBe("超出授权范围");
+
+    const withoutDetail = await sink.record({ ...BASE_AUDIT });
+    expect(withoutDetail.reason).toBe("OK");
+    expect(withoutDetail.reasonDetail).toBeNull();
   });
 
   it("按 trace 查询", async () => {

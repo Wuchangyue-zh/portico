@@ -35,8 +35,17 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".idempotency_records TO portico
 -- 运行时不能碰迁移记录
 REVOKE ALL ON :"schema".schema_migrations FROM portico_app;
 
--- 清理：只给执行清理函数的权限
-GRANT EXECUTE ON FUNCTION :"schema".purge_expired() TO portico_maint;
+-- 清理：只给执行清理函数的权限。
+-- 0003 起签名带参数（默认保留天数），授权必须按新签名写，否则 GRANT 会失败。
+GRANT EXECUTE ON FUNCTION :"schema".purge_expired(integer) TO portico_maint;
+
+-- 运行时绝不能执行清理：显式撤销，避免"默认授予 PUBLIC"的历史遗留
+REVOKE EXECUTE ON FUNCTION :"schema".purge_expired(integer) FROM portico_app;
+REVOKE EXECUTE ON FUNCTION :"schema".purge_expired(integer) FROM PUBLIC;
+
+-- 0003 新增的两列：app 只需要读，不需要单独授权（列级授权默认跟随表级 SELECT）
+-- 这里显式声明一遍，让"新列也能读"这件事在脚本里可见
+GRANT SELECT (reason_code, reason_detail) ON :"schema".audit_events TO portico_app;
 
 -- 迁移执行器需要读写迁移记录（由 portico_owner 执行）
 GRANT SELECT, INSERT ON :"schema".schema_migrations TO portico_owner;

@@ -25,7 +25,8 @@ async function collectEventIds(): Promise<string[]> {
         operation: "invoke",
         phase: "outcome",
         decision: "allow",
-        reason: String(index),
+        reasonCode: "OK",
+        reasonDetail: String(index),
         traceId: "trc_bulk",
         resultStatus: "succeeded",
       }),
@@ -51,7 +52,7 @@ describe("S-8 内存审计的 event_id", () => {
       operation: "invoke",
       phase: "outcome",
       decision: "allow",
-      reason: "ok",
+      reasonCode: "OK",
       traceId: "trc_one",
       resultStatus: "succeeded",
     });

@@ -91,7 +91,9 @@ describe("test_p06_bypass_and_enumeration.py", () => {
     // 拒绝的理由必须能区分"没权限/不存在"与"策略拒绝"：
     // 前者在 _resolve 里就拒了，reason 固定为 capability_unavailable。
     expect(last?.capabilityId).toBe("crm.customer.update_note");
-    expect(last?.reason).toBe("capability_unavailable");
+    // §16.2：原因码统一成大写常量；reason 列（废弃）也等于它
+    expect(last?.reasonCode).toBe("CAPABILITY_UNAVAILABLE");
+    expect(last?.reason).toBe("CAPABILITY_UNAVAILABLE");
     expect(last?.resultStatus).toBe("rejected");
   });
 

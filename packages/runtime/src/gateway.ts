@@ -17,6 +17,8 @@ import { validateInput } from "@portico/contract";
 import type { Adapter, AdapterRegistry } from "./adapter.ts";
 import { ExecutionContext as Context } from "./adapter.ts";
 import type { AuditDecision, AuditResultStatus, AuditSink } from "./audit.ts";
+import { AUDIT_REASON_CODES, clampReasonDetail, reasonCodeFromErrorCode } from "./audit-reason.ts";
+import type { AuditReasonCode } from "./audit-reason.ts";
 import { MemoryAuditSink, retentionDeadline } from "./audit.ts";
 import { canonicalDigest } from "./canonical.ts";
 import {
@@ -67,9 +69,15 @@ function isBusinessRejection(code: string): boolean {
   return BUSINESS_REJECTION_CODES.has(code);
 }
 
-/** 审计里的 reason：平台错误用错误码，其余用 INTERNAL（不落原始文案，可能带上游数据）。 */
-function reasonOf(error: unknown): string {
-  return error instanceof PorticoError ? error.code : "INTERNAL";
+/**
+ * 审计里的原因码：平台错误按映射表转换，其余一律 INTERNAL。
+ *
+ * 不落原始文案——它可能带上游数据（客户名、订单号、SQL 片段）。
+ */
+function reasonOf(error: unknown): AuditReasonCode {
+  return error instanceof PorticoError
+    ? reasonCodeFromErrorCode(error.code)
+    : AUDIT_REASON_CODES.INTERNAL;
 }
 
 function hexId(length: number): string {
@@ -195,7 +203,7 @@ export class LocalGateway implements GatewayPort {
     try {
       validateInput(contract, params);
     } catch (error) {
-      await this.#auditDeny(actor, contract, params, "VALIDATION_ERROR", traceId, started);
+      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
       throw error;
     }
 
@@ -204,14 +212,14 @@ export class LocalGateway implements GatewayPort {
     let writeKey: string | null = null;
     if (isWrite) {
       if (!idempotencyKey) {
-        await this.#auditDeny(actor, contract, params, "VALIDATION_ERROR", traceId, started);
+        await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
         throw new ValidationError(`能力 ${capabilityId} 有业务副作用，必须携带幂等键`, {
           details: { capability_id: capabilityId },
         });
       }
       // D-34：键由模型自填，只判非空的话一个 900KB 的字符串也能进内存流水。
       if (!isValidIdempotencyKey(idempotencyKey)) {
-        await this.#auditDeny(actor, contract, params, "VALIDATION_ERROR", traceId, started);
+        await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
         throw new ValidationError(
           `幂等键不合法：只允许字母、数字与 . _ : -，长度 1–${String(MAX_IDEMPOTENCY_KEY_LENGTH)}`,
           { details: { field: "idempotency_key", capability_id: capabilityId } },
@@ -246,7 +254,7 @@ export class LocalGateway implements GatewayPort {
     } catch (cause) {
       const reason = cause instanceof Error ? cause.message : String(cause);
       // 适配器缺失属于"执行端配置错误"，审计里按失败记（不是拒绝）
-      await this.#auditDeny(actor, contract, params, "UPSTREAM_UNAVAILABLE", traceId, started, "failed");
+      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE, traceId, started, "failed");
       throw new UpstreamUnavailable(reason, { cause });
     }
 
@@ -299,7 +307,15 @@ export class LocalGateway implements GatewayPort {
       throw error;
     }
 
-    await this.#auditOutcomeOrFail(actor, contract, params, "ok", traceId, started, "succeeded");
+    await this.#auditOutcomeOrFail(
+      actor,
+      contract,
+      params,
+      AUDIT_REASON_CODES.OK,
+      traceId,
+      started,
+      "succeeded",
+    );
     return this.#succeeded(contract, payload, traceId);
   }
 
@@ -327,7 +343,7 @@ export class LocalGateway implements GatewayPort {
     try {
       digest = canonicalDigest(context.params);
     } catch (error) {
-      await this.#auditDeny(actor, contract, params, "VALIDATION_ERROR", traceId, started);
+      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.VALIDATION_ERROR, traceId, started);
       throw error;
     }
 
@@ -343,7 +359,7 @@ export class LocalGateway implements GatewayPort {
       });
     } catch (cause) {
       // 占位失败就不执行：拿不到"至多一次"的保证，宁可拒绝
-      await this.#auditDeny(actor, contract, params, "UPSTREAM_UNAVAILABLE", traceId, started);
+      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE, traceId, started);
       throw new UpstreamUnavailable("幂等记录写入失败，已拒绝执行", { cause });
     }
 
@@ -358,7 +374,7 @@ export class LocalGateway implements GatewayPort {
         contract,
         params,
         "allow",
-        "execute",
+        AUDIT_REASON_CODES.OK,
         traceId,
         "pending",
         started,
@@ -400,7 +416,7 @@ export class LocalGateway implements GatewayPort {
           actor,
           contract,
           params,
-          error.code,
+          reasonCodeFromErrorCode(error.code),
           traceId,
           started,
           "failed",
@@ -436,7 +452,7 @@ export class LocalGateway implements GatewayPort {
         actor,
         contract,
         params,
-        "UPSTREAM_UNAVAILABLE",
+        AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
         traceId,
         started,
         "failed",
@@ -459,7 +475,15 @@ export class LocalGateway implements GatewayPort {
       });
     }
 
-    await this.#auditOutcomeOrFail(actor, contract, params, "ok", traceId, started, "succeeded");
+    await this.#auditOutcomeOrFail(
+      actor,
+      contract,
+      params,
+      AUDIT_REASON_CODES.OK,
+      traceId,
+      started,
+      "succeeded",
+    );
     return this.#succeeded(contract, payload, traceId);
   }
 
@@ -519,7 +543,7 @@ export class LocalGateway implements GatewayPort {
         actor,
         contract,
         params,
-        "UPSTREAM_UNAVAILABLE",
+        AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
         traceId,
         started,
         "failed",
@@ -531,7 +555,7 @@ export class LocalGateway implements GatewayPort {
     }
 
     if (record.requestDigest !== digest) {
-      await this.#auditDeny(actor, contract, params, "IDEMPOTENCY_CONFLICT", traceId, started);
+      await this.#auditDeny(actor, contract, params, AUDIT_REASON_CODES.IDEMPOTENCY_CONFLICT, traceId, started);
       throw new IdempotencyConflict(
         "同一幂等键提交了不同参数，已拒绝；请使用新的幂等键发起新指令",
       );
@@ -542,7 +566,7 @@ export class LocalGateway implements GatewayPort {
         actor,
         contract,
         params,
-        "idempotent_replay",
+        AUDIT_REASON_CODES.IDEMPOTENT_REPLAY,
         traceId,
         started,
         "succeeded",
@@ -575,7 +599,7 @@ export class LocalGateway implements GatewayPort {
         actor,
         contract,
         params,
-        "UPSTREAM_UNAVAILABLE",
+        AUDIT_REASON_CODES.UPSTREAM_UNAVAILABLE,
         traceId,
         started,
         "failed",
@@ -591,7 +615,7 @@ export class LocalGateway implements GatewayPort {
       actor,
       contract,
       params,
-      "IDEMPOTENCY_CONFLICT",
+      AUDIT_REASON_CODES.IDEMPOTENCY_CONFLICT,
       traceId,
       started,
       "rejected",
@@ -664,7 +688,7 @@ export class LocalGateway implements GatewayPort {
           phase: "outcome",
           resourceId: null,
           decision: "deny",
-          reason: "capability_unavailable",
+          reasonCode: AUDIT_REASON_CODES.CAPABILITY_UNAVAILABLE,
           traceId,
           resultStatus: "rejected",
         });
@@ -690,7 +714,16 @@ export class LocalGateway implements GatewayPort {
     }
     // M-4：走 #auditDeny。审计失败要吞掉——拒绝本身是安全的，不能让
     // "记不下来"把 Forbidden 变成一个 500，也不能让审计库的错误顶掉拒绝原因。
-    await this.#auditDeny(actor, contract, params, decision.reason, traceId, started);
+    await this.#auditDeny(
+      actor,
+      contract,
+      params,
+      AUDIT_REASON_CODES.FORBIDDEN,
+      traceId,
+      started,
+      "rejected",
+      decision.reason,
+    );
     throw new Forbidden(decision.reason);
   }
 
@@ -758,13 +791,25 @@ export class LocalGateway implements GatewayPort {
     actor: Actor,
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
-    reason: string,
+    reasonCode: AuditReasonCode,
     traceId: string,
     started: number,
     resultStatus: AuditResultStatus,
+    reasonDetail?: string,
   ): Promise<void> {
     try {
-      await this.#audit(actor, contract, params, "allow", reason, traceId, resultStatus, started);
+      await this.#audit(
+        actor,
+        contract,
+        params,
+        "allow",
+        reasonCode,
+        traceId,
+        resultStatus,
+        started,
+        "outcome",
+        reasonDetail,
+      );
     } catch (cause) {
       this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
         capability: contract.capabilityId,
@@ -790,13 +835,25 @@ export class LocalGateway implements GatewayPort {
     actor: Actor,
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
-    reason: string,
+    reasonCode: AuditReasonCode,
     traceId: string,
     started: number,
     resultStatus: AuditResultStatus,
+    reasonDetail?: string,
   ): Promise<void> {
     try {
-      await this.#audit(actor, contract, params, "allow", reason, traceId, resultStatus, started);
+      await this.#audit(
+        actor,
+        contract,
+        params,
+        "allow",
+        reasonCode,
+        traceId,
+        resultStatus,
+        started,
+        "outcome",
+        reasonDetail,
+      );
     } catch (cause) {
       this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
         capability: contract.capabilityId,
@@ -815,13 +872,25 @@ export class LocalGateway implements GatewayPort {
     actor: Actor,
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
-    reason: string,
+    reasonCode: AuditReasonCode,
     traceId: string,
     started: number,
     resultStatus: AuditResultStatus = "rejected",
+    reasonDetail?: string,
   ): Promise<void> {
     try {
-      await this.#audit(actor, contract, params, "deny", reason, traceId, resultStatus, started);
+      await this.#audit(
+        actor,
+        contract,
+        params,
+        "deny",
+        reasonCode,
+        traceId,
+        resultStatus,
+        started,
+        "outcome",
+        reasonDetail,
+      );
     } catch (cause) {
       this.#log("audit.write_failed", auditFailureReason(cause), traceId, {
         capability: contract.capabilityId,
@@ -835,13 +904,15 @@ export class LocalGateway implements GatewayPort {
     contract: CapabilityContract,
     params: Readonly<Record<string, unknown>>,
     decision: AuditDecision,
-    reason: string,
+    reasonCode: AuditReasonCode,
     traceId: string,
     resultStatus: AuditResultStatus,
     started: number | null,
     phase: "attempt" | "outcome" = "outcome",
+    reasonDetail?: string,
   ): Promise<void> {
     const now = new Date();
+    const detail = clampReasonDetail(reasonDetail);
     await this.auditor.record({
       orgId: actor.orgId,
       actorId: actor.subjectId,
@@ -851,7 +922,8 @@ export class LocalGateway implements GatewayPort {
       phase,
       resourceId: resourceIdOf(params),
       decision,
-      reason,
+      reasonCode,
+      ...(detail === undefined ? {} : { reasonDetail: detail }),
       traceId,
       resultStatus,
       latencyMs: started === null ? 0 : Math.trunc(performance.now() - started),

@@ -25,7 +25,7 @@ export const AUDIT_BASE: AuditRecordInput = {
   phase: "outcome",
   resourceId: "ORD-1000",
   decision: "allow",
-  reason: "ok",
+  reasonCode: "OK",
   traceId: "trc_base",
   resultStatus: "succeeded",
   latencyMs: 7,
