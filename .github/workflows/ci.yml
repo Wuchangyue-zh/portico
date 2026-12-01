@@ -43,6 +43,8 @@ jobs:
       PORTICO_TEST_DATABASE_URL: postgresql://portico:portico@127.0.0.1:5432/portico
       # 缺连接串时判失败，不允许静默跳过
       PORTICO_REQUIRE_DB_TESTS: "1"
+      # §16.6：roles.sql 只在一次性容器里执行，本地共享库默认跳过
+      PORTICO_ROLE_TESTS: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -93,3 +95,54 @@ jobs:
         run: pnpm smoke:mcp:pg
         env:
           PORTICO_DATABASE_URL: postgresql://portico:portico@127.0.0.1:5432/portico
+
+  # §16.6：真正构建并跑一次镜像，去掉部署手册里"未实测"的标注。
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f docs/deploy/Dockerfile -t portico:ci .
+
+      - name: Start container
+        run: |
+          docker run -d --name portico-ci             -p 127.0.0.1:8099:8099             -e PORTICO_GATEWAY_SECRET=ci-docker-secret-0123456789             portico:ci
+
+      # 健康检查从 starting 变成 healthy，最多等 60 秒
+      - name: Wait for healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' portico-ci)
+            echo "health=$status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          docker logs portico-ci
+          exit 1
+
+      # 不带网关密钥必须 401（D-33：所有 /mcp 请求都先校验密钥）
+      - name: Unauthenticated request is rejected
+        run: |
+          code=$(curl -s -o /tmp/unauth.txt -w '%{http_code}'             -X POST http://127.0.0.1:8099/mcp             -H 'content-type: application/json'             --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}')
+          echo "status=$code"
+          cat /tmp/unauth.txt
+          [ "$code" = "401" ]
+
+      # 带正确密钥能完成 initialize
+      - name: Authenticated initialize succeeds
+        run: |
+          code=$(curl -s -o /tmp/auth.txt -w '%{http_code}'             -X POST http://127.0.0.1:8099/mcp             -H 'content-type: application/json'             -H 'accept: application/json, text/event-stream'             -H 'x-portico-gateway-secret: ci-docker-secret-0123456789'             -H 'x-obot-user-id: U-1001'             --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}')
+          echo "status=$code"
+          cat /tmp/auth.txt
+          [ "$code" = "200" ]
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker logs portico-ci || true
+
+      - name: Stop container
+        if: always()
+        run: docker rm -f portico-ci || true
