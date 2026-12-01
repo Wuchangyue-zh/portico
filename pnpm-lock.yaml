@@ -17,6 +17,9 @@ importers:
       '@portico/contract':
         specifier: workspace:*
         version: link:packages/contract
+      '@portico/im-bot':
+        specifier: workspace:*
+        version: link:packages/im-bot
       '@portico/mock-legacy':
         specifier: workspace:*
         version: link:examples/mock-legacy

@@ -15,14 +15,16 @@
     "test": "vitest run",
     "smoke:node": "node examples/mock-legacy/src/smoke.ts",
     "demo": "node scripts/demo.ts",
-    "mcp:serve": "node scripts/mcp-server.ts",
+    "mcp:serve": "node --env-file-if-exists=.env scripts/mcp-server.ts",
     "smoke:mcp": "node scripts/smoke-mcp.ts",
     "mcp:forensics": "node scripts/mcp-forensics.ts",
     "db:migrate": "node --env-file-if-exists=.env packages/store-postgres/src/cli-migrate.ts",
     "smoke:mcp:pg": "node --env-file-if-exists=.env scripts/smoke-mcp-pg.ts",
     "db:purge": "node --env-file-if-exists=.env packages/store-postgres/src/cli-purge.ts",
     "db:uncertain": "node --env-file-if-exists=.env packages/store-postgres/src/cli-uncertain.ts",
-    "probe:integrations": "node --env-file-if-exists=.env scripts/probe-integrations.ts"
+    "probe:integrations": "node --env-file-if-exists=.env scripts/probe-integrations.ts",
+    "bot:serve": "node --env-file-if-exists=.env scripts/im-bot.ts",
+    "bot:keygen": "node scripts/bot-keygen.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -37,6 +39,7 @@
     "@portico/runtime": "workspace:*",
     "@portico/mock-legacy": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@portico/store-postgres": "workspace:*"
+    "@portico/store-postgres": "workspace:*",
+    "@portico/im-bot": "workspace:*"
   }
 }
