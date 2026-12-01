@@ -13,6 +13,7 @@ export * from "./gateway.ts";
 export * from "./idempotency.ts";
 // 审计与幂等存储的接口 + 内存实现（持久化设计 §3）
 export * from "./canonical.ts";
+export * from "./audit-reason.ts";
 export * from "./audit.ts";
 export * from "./idempotency-store.ts";
 

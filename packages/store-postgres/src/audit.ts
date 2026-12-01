@@ -6,7 +6,7 @@
  *   - 表上只有 INSERT/SELECT 权限，UPDATE 被触发器挡住（设计 §4）；
  *   - 时间字段存 `timestamptz`，读出时统一转成 RFC 3339 UTC 字符串（D-16）。
  */
-import { AuditEvent, newAuditEventId } from "@portico/runtime";
+import { AuditEvent, clampReasonDetail, newAuditEventId } from "@portico/runtime";
 import type { AuditQuery, AuditRecordInput, AuditSink } from "@portico/runtime";
 
 import type { StorePool } from "./pool.ts";
@@ -23,6 +23,8 @@ interface AuditRow {
   readonly resource_id: string | null;
   readonly decision: string;
   readonly reason: string;
+  readonly reason_code: string | null;
+  readonly reason_detail: string | null;
   readonly trace_id: string;
   readonly result_status: string;
   readonly latency_ms: number;
@@ -53,6 +55,8 @@ function toEvent(row: AuditRow): AuditEvent {
     resourceId: row.resource_id,
     decision,
     reason: row.reason,
+    reasonCode: row.reason_code,
+    reasonDetail: row.reason_detail,
     traceId: row.trace_id,
     resultStatus,
     latencyMs: row.latency_ms,
@@ -61,8 +65,8 @@ function toEvent(row: AuditRow): AuditEvent {
 }
 
 const SELECT_COLUMNS = `event_id, occurred_at, org_id, actor_id, capability_id,
-  capability_version, operation, phase, resource_id, decision, reason, trace_id,
-  result_status, latency_ms, retention_until`;
+  capability_version, operation, phase, resource_id, decision, reason, reason_code,
+  reason_detail, trace_id, result_status, latency_ms, retention_until`;
 
 export class PostgresAuditSink implements AuditSink {
   /**
@@ -86,9 +90,9 @@ export class PostgresAuditSink implements AuditSink {
     const result = await this.#pool.query<AuditRow>(
       `INSERT INTO audit_events (
          event_id, occurred_at, org_id, actor_id, capability_id, capability_version,
-         operation, phase, resource_id, decision, reason, trace_id, result_status,
-         latency_ms, retention_until
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         operation, phase, resource_id, decision, reason, reason_code, reason_detail,
+         trace_id, result_status, latency_ms, retention_until
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
        RETURNING ${SELECT_COLUMNS}`,
       [
         eventId,
@@ -101,7 +105,10 @@ export class PostgresAuditSink implements AuditSink {
         input.phase,
         input.resourceId ?? null,
         input.decision,
-        input.reason,
+        // reason 列保留但废弃：= reasonDetail ?? reasonCode，与内存实现一致
+        input.reason ?? clampReasonDetail(input.reasonDetail) ?? input.reasonCode,
+        input.reasonCode,
+        clampReasonDetail(input.reasonDetail) ?? null,
         input.traceId,
         input.resultStatus,
         input.latencyMs ?? 0,

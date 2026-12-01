@@ -421,7 +421,7 @@ describe("§8-8 三类失败都会写审计", () => {
 
     const last = memoryEvents(audit).at(-1);
     expect(last?.decision).toBe("deny");
-    expect(last?.reason).toBe("VALIDATION_ERROR");
+    expect(last?.reasonCode).toBe("VALIDATION_ERROR");
     expect(adapter.calls).toBe(0);
   });
 
@@ -433,7 +433,7 @@ describe("§8-8 三类失败都会写审计", () => {
 
     const last = memoryEvents(audit).at(-1);
     expect(last?.decision).toBe("deny");
-    expect(last?.reason).toBe("VALIDATION_ERROR");
+    expect(last?.reasonCode).toBe("VALIDATION_ERROR");
     expect(adapter.calls).toBe(0);
   });
 
@@ -450,7 +450,7 @@ describe("§8-8 三类失败都会写审计", () => {
     // attempt + outcome 两条
     expect(events.map((event) => event.phase)).toEqual(["attempt", "outcome"]);
     expect(events.at(-1)?.resultStatus).toBe("failed");
-    expect(events.at(-1)?.reason).toBe("INTERNAL");
+    expect(events.at(-1)?.reasonCode).toBe("INTERNAL");
 
     const record = await gateway.idempotencyStore.get({
       orgId: actor.orgId,
@@ -473,7 +473,7 @@ describe("§5 写操作的两条审计", () => {
     expect(events.map((event) => event.phase)).toEqual(["attempt", "outcome"]);
     expect(events[0]?.resultStatus).toBe("pending");
     expect(events[1]?.resultStatus).toBe("succeeded");
-    expect(events[1]?.reason).toBe("ok");
+    expect(events[1]?.reasonCode).toBe("OK");
   });
 
   it("只读操作只有一条 outcome 审计", async () => {
@@ -498,7 +498,7 @@ describe("§5 写操作的两条审计", () => {
       (event) => event.traceId === replay.traceId && event.phase === "outcome",
     );
     expect(replayEvents).toHaveLength(1);
-    expect(replayEvents[0]?.reason).toBe("idempotent_replay");
+    expect(replayEvents[0]?.reasonCode).toBe("IDEMPOTENT_REPLAY");
     expect(adapter.calls).toBe(1);
   });
 });
@@ -595,7 +595,7 @@ describe("C-3 写操作收尾失败", () => {
 
     // 有 outcome 审计，reason 为 UPSTREAM_UNAVAILABLE
     const outcomes = memoryEvents(audit).filter((event) => event.phase === "outcome");
-    expect(outcomes.at(-1)?.reason).toBe("UPSTREAM_UNAVAILABLE");
+    expect(outcomes.at(-1)?.reasonCode).toBe("UPSTREAM_UNAVAILABLE");
     expect(outcomes.at(-1)?.resultStatus).toBe("failed");
 
     // 重放：不再执行

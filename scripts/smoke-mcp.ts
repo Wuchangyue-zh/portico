@@ -297,11 +297,11 @@ async function runChecks(): Promise<void> {
 
     if (typeof replayTrace === "string") {
       const events = await stores.audit.findByTrace(replayTrace);
-      const reasons = events.map((event) => event.reason);
+      const reasons = events.map((event) => event.reasonCode);
       console.log(`[10] 重放审计 → trace=${replayTrace} reason=${JSON.stringify(reasons)}`);
       check(
-        reasons.includes("idempotent_replay"),
-        `重放审计里没有 idempotent_replay，实际：${JSON.stringify(reasons)}`,
+        reasons.includes("IDEMPOTENT_REPLAY"),
+        `重放审计里没有 IDEMPOTENT_REPLAY，实际：${JSON.stringify(reasons)}`,
       );
       // 重放不执行适配器，所以这条 trace 下没有 attempt
       check(

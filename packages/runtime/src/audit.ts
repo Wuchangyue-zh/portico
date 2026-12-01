@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { clampReasonDetail } from "./audit-reason.ts";
+
 /**
  * 审计的接口与内存实现。
  *
@@ -35,7 +37,12 @@ export class AuditEvent {
   readonly phase: AuditPhase;
   readonly resourceId: string | null;
   readonly decision: AuditDecision;
+  /** 【已废弃】= reasonDetail ?? reasonCode，为兼容旧读方保留到下一个大版本。 */
   readonly reason: string;
+  /** 机器可读的原因码，取值见 AUDIT_REASON_CODES。 */
+  readonly reasonCode: string | null;
+  /** 供人读的原因说明（不放原始入参，最长 500 字符）。 */
+  readonly reasonDetail: string | null;
   readonly traceId: string;
   readonly resultStatus: AuditResultStatus;
   readonly latencyMs: number;
@@ -54,6 +61,8 @@ export class AuditEvent {
     readonly resourceId: string | null;
     readonly decision: AuditDecision;
     readonly reason: string;
+    readonly reasonCode: string | null;
+    readonly reasonDetail: string | null;
     readonly traceId: string;
     readonly resultStatus: AuditResultStatus;
     readonly latencyMs: number;
@@ -70,6 +79,8 @@ export class AuditEvent {
     this.resourceId = init.resourceId;
     this.decision = init.decision;
     this.reason = init.reason;
+    this.reasonCode = init.reasonCode;
+    this.reasonDetail = init.reasonDetail;
     this.traceId = init.traceId;
     this.resultStatus = init.resultStatus;
     this.latencyMs = init.latencyMs;
@@ -87,7 +98,18 @@ export interface AuditRecordInput {
   readonly phase: AuditPhase;
   readonly resourceId?: string | null;
   readonly decision: AuditDecision;
-  readonly reason: string;
+  /**
+   * 机器可读的原因码（必填）。取值必须在 AUDIT_REASON_CODES 里——
+   * 有一条测试遍历网关的所有出口来守住这一点。
+   */
+  readonly reasonCode: string;
+  /** 供人读的说明，可选；超长会被截断到 500 字符。 */
+  readonly reasonDetail?: string;
+  /**
+   * 已废弃的 `reason` 列。不传时由实现写成 `reasonDetail ?? reasonCode`，
+   * 保持 NOT NULL 与旧读方的兼容。
+   */
+  readonly reason?: string;
   readonly traceId: string;
   readonly resultStatus: AuditResultStatus;
   readonly latencyMs?: number;
@@ -141,7 +163,9 @@ export class MemoryAuditSink implements AuditSink {
       phase: input.phase,
       resourceId: input.resourceId ?? null,
       decision: input.decision,
-      reason: input.reason,
+      reason: input.reason ?? clampReasonDetail(input.reasonDetail) ?? input.reasonCode,
+      reasonCode: input.reasonCode,
+      reasonDetail: clampReasonDetail(input.reasonDetail) ?? null,
       traceId: input.traceId,
       resultStatus: input.resultStatus,
       latencyMs: input.latencyMs ?? 0,
