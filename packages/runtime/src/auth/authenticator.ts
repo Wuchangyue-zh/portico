@@ -16,7 +16,7 @@ import { Unauthorized } from "../errors.ts";
 import type { HeaderBag } from "../integrations/obot.ts";
 import { getHeader } from "../integrations/obot.ts";
 
-export type AuthMode = "obot" | "dev-token";
+export type AuthMode = "obot" | "dev-token" | "assertion";
 
 /** 认证结果。与模式无关，交给 IdentityBridge 映射成 Actor。 */
 export interface AuthenticatedCaller {
