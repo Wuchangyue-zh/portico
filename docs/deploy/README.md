@@ -209,6 +209,8 @@ CI 只验证到 initialize；带身份的 `tools/call` 由 `pnpm smoke:mcp` 覆�
 
 ## 4.0 认证模式
 
+**全部环境变量及说明见仓库根目录的 `.env.example`**（复制为 `.env` 后按需填写）。
+
 用 `PORTICO_AUTH_MODE` 选择一种认证模式，一次只能启用一种。详见 `docs/Portico-认证设计-2026-12-01.md`。
 
 | 模式 | 用途 | 需要的配置 |
