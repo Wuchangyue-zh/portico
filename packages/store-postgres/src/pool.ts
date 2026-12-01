@@ -256,6 +256,25 @@ export class StorePool {
   }
 }
 
+/**
+ * 当前账号是不是 schema 下任一表的属主（§16.5 / S-7）。
+ *
+ * 属主可以 `ALTER TABLE … DISABLE TRIGGER`，审计"只能追加"就形同虚设。
+ * 生产环境必须用非属主的受限角色连接。
+ */
+export async function isTableOwner(pool: StorePool): Promise<boolean> {
+  const result = await pool.query<{ owned: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+         FROM pg_tables t
+         JOIN pg_roles r ON r.rolname = current_user
+        WHERE t.schemaname = $1 AND t.tableowner = r.rolname
+     ) AS owned`,
+    [pool.schema],
+  );
+  return result.rows[0]?.owned === true;
+}
+
 /** 连上之后读当前账号是否是超级用户（设计 §6 的启动期检查用）。 */
 export async function isSuperuser(pool: StorePool): Promise<boolean> {
   const result = await pool.query<{ rolsuper: boolean }>(
