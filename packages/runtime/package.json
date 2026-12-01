@@ -23,6 +23,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@portico/contract": "workspace:*",
     "ajv": "^8.20.0",
+    "jose": "^6.2.19",
     "zod": "^4.6.7"
   }
 }

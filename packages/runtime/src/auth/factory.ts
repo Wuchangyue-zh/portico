@@ -11,15 +11,23 @@
 import { ValidationError } from "../errors.ts";
 import { ObotAuthenticator } from "../integrations/obot.ts";
 import type { AuthMode, Authenticator } from "./authenticator.ts";
+import type { AssertionPublicKey } from "./assertion.ts";
+import { AssertionAuthenticator, parseAssertionKeys, validateAssertionIdentifier } from "./assertion.ts";
 import type { DevTokenEntry } from "./dev-token.ts";
 import { DevTokenAuthenticator, parseDevTokens, validateDevTokens } from "./dev-token.ts";
 import { assertGatewaySecret } from "./secret.ts";
 
 export type AuthConfig =
   | { readonly mode: "obot"; readonly gatewaySecret: string }
-  | { readonly mode: "dev-token"; readonly tokens: Readonly<Record<string, DevTokenEntry>> };
+  | { readonly mode: "dev-token"; readonly tokens: Readonly<Record<string, DevTokenEntry>> }
+  | {
+      readonly mode: "assertion";
+      readonly issuer: string;
+      readonly audience: string;
+      readonly keys: readonly AssertionPublicKey[];
+    };
 
-export const SUPPORTED_AUTH_MODES: readonly AuthMode[] = ["obot", "dev-token"];
+export const SUPPORTED_AUTH_MODES: readonly AuthMode[] = ["obot", "dev-token", "assertion"];
 
 function isProduction(env: Readonly<Record<string, string | undefined>>): boolean {
   return env["PORTICO_ENV"] === "production";
@@ -68,6 +76,23 @@ export function readAuthConfigFromEnv(env: Readonly<Record<string, string | unde
       validateDevTokens(tokens);
       return { mode: "dev-token", tokens };
     }
+    case "assertion": {
+      if (gatewaySecret !== "") {
+        throw new ValidationError(
+          "PORTICO_AUTH_MODE=assertion 时不要同时配置 PORTICO_GATEWAY_SECRET",
+        );
+      }
+      // 生产环境允许：这是钉钉 / 企业微信机器人场景的正式认证方式
+      return {
+        mode: "assertion",
+        issuer: validateAssertionIdentifier("PORTICO_ASSERTION_ISSUER", env["PORTICO_ASSERTION_ISSUER"]),
+        audience: validateAssertionIdentifier(
+          "PORTICO_ASSERTION_AUDIENCE",
+          env["PORTICO_ASSERTION_AUDIENCE"],
+        ),
+        keys: parseAssertionKeys(env["PORTICO_ASSERTION_PUBLIC_KEYS"]),
+      };
+    }
     default:
       throw new ValidationError(
         `不支持的 PORTICO_AUTH_MODE：${JSON.stringify(mode.slice(0, 32))}；` +
@@ -82,5 +107,7 @@ export function createAuthenticator(config: AuthConfig): Authenticator {
       return new ObotAuthenticator(config.gatewaySecret);
     case "dev-token":
       return new DevTokenAuthenticator(config.tokens);
+    case "assertion":
+      return new AssertionAuthenticator(config);
   }
 }

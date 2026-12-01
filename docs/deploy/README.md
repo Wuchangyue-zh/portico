@@ -215,7 +215,7 @@ CI 只验证到 initialize；带身份的 `tools/call` 由 `pnpm smoke:mcp` 覆�
 |---|---|---|
 | `obot` | 前面有 Obot 网关 | `PORTICO_GATEWAY_SECRET`（至少 16 位） |
 | `dev-token` | 本地开发和演示，**生产环境下拒绝启动** | `PORTICO_DEV_TOKENS` |
-| `assertion` | 钉钉、企业微信机器人签发的身份断言 | 开发中 |
+| `assertion` | 钉钉 / 企业微信机器人签发的身份断言（ES256 或 EdDSA，头部 `typ` 为 `portico-caller+jwt`，有效期不超过 10 分钟） | `PORTICO_ASSERTION_ISSUER`、`PORTICO_ASSERTION_AUDIENCE`、`PORTICO_ASSERTION_PUBLIC_KEYS`（JWKS，**只放公钥**） |
 
 没设 `PORTICO_AUTH_MODE`、但设了 `PORTICO_GATEWAY_SECRET` 时，按 `obot` 模式运行，现有部署不用改配置。两项都没设时拒绝启动。
 
@@ -225,7 +225,7 @@ $env:PORTICO_AUTH_MODE="dev-token"
 $env:PORTICO_DEV_TOKENS='{"dev-token-south-000001":{"sub":"U-1001","name":"华南销售","groups":["portico-sales-south"]}}'
 node --env-file-if-exists=.env scripts/mcp-server.ts
 ```
-调用时带上 `Authorization: [REDACTED_TOKEN]`。这个模式只认令牌，请求里的 `x-obot-*` 头会被忽略。
+调用时带上 `Authorization: Bearer dev-token-south-000001`。这个模式只认令牌，请求里的 `x-obot-*` 头会被忽略。
 
 ## 4.1 数据库与升级顺序
 
