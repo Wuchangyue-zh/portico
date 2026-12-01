@@ -27,15 +27,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 参考实现不在工作区里，从附注 tag 检出到独立目录
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: poc-python-final
           path: poc-final
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 

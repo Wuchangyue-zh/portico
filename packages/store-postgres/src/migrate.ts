@@ -146,6 +146,10 @@ export async function migrate(
   const migrations = loadMigrations(options.directory);
 
   await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
+  // 第 9 轮遗留项：ROLLBACK 或解锁失败时，调用方必须看到**原始**错误。
+  // 连接坏了时会话级 advisory lock 会随连接关闭自动释放；迁移失败会让启动或 CLI
+  // 直接退出并关池，所以坏连接不会被后续请求复用。
+  let result: MigrateResult;
   try {
     await bootstrap(client, schema);
     const already = await appliedMigrations(client, schema);
@@ -180,16 +184,28 @@ export async function migrate(
         );
         await client.query("COMMIT");
       } catch (error) {
-        await client.query("ROLLBACK");
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // 原始错误优先；连接状态未知，由上面的说明兜底
+        }
         throw error;
       }
       applied.push(migration.version);
     }
 
-    return { applied, skipped, schema };
-  } finally {
-    await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+    result = { applied, skipped, schema };
+  } catch (error) {
+    try {
+      await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+    } catch {
+      // 原始错误优先
+    }
+    throw error;
   }
+  // 成功路径上解锁失败要如实报告
+  await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+  return result;
 }
 
 /** 最近一次迁移的版本号；空库返回 0。启动期的"迁移是否最新"检查用它。 */
