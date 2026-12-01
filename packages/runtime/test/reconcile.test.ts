@@ -1,28 +1,35 @@
 /**
- * §16.3：uncertain 记录的人工核对。
+ * §16.3 / §17：uncertain 记录的人工核对 —— 内存实现的语义测试。
  *
- * 这是唯一会**主动改变幂等记录状态**的运维动作，所以每一条都按最严处理：
- *   - 只能作用于 uncertain；其它状态一律拒绝；
- *   - resolve 与审计写入必须在同一个事务里，审计写失败就整体回滚；
- *   - `list` 的输出里不能出现参数或响应内容（运维不需要、也不该看到业务数据）。
+ * 这一层测的是"规则"，与数据库无关：
+ *   - 只能作用于 uncertain；
+ *   - 改记录与写审计在同一个事务里，审计写失败就整体回滚；
+ *   - `list` 不泄露业务内容；
+ *   - M-7 的入参限制与 reason_detail 格式。
+ *
+ * PG 实现的原子性（真 BEGIN/ROLLBACK、max:1 连接池、CLI 端到端）在
+ * `packages/store-postgres/test/postgres-reconcile.test.ts`。
  */
 import { describe, expect, it } from "vitest";
 
 import {
+  RECONCILE_BY_MAX_LENGTH,
+  RECONCILE_NOTE_MAX_LENGTH,
   reconcileList,
   reconcileResolve,
-  type ClaimInput,
-  type ClaimResult,
+  type AuditRecordInput,
   type IdempotencyRecord,
   type IdempotencyScope,
-  type IdempotencyStore,
-} from "@portico/runtime";
-import type { AuditSink, AuditRecordInput } from "@portico/runtime";
+  type ReconcileStore,
+  type ReconcileTx,
+} from "../src/index.ts";
 
-/** 内存实现 + 可控的失败注入：用来验证"审计失败则整体回滚"。 */
-class TestStore implements IdempotencyStore {
+/** 内存实现 + 可控失败注入：验证"审计失败则整体回滚"。 */
+class TestStore implements ReconcileStore {
   readonly records = new Map<string, IdempotencyRecord>();
-  failOn: "delete" | "update" | null = null;
+  readonly audits: AuditRecordInput[] = [];
+  failAudit = false;
+  failUpdate = false;
 
   #key(scope: IdempotencyScope): string {
     return [scope.orgId, scope.actorId, scope.capabilityId, scope.idempotencyKey].join("\u0000");
@@ -32,50 +39,8 @@ class TestStore implements IdempotencyStore {
     this.records.set(this.#key(record.scope), record);
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async claim(input: ClaimInput): Promise<ClaimResult> {
-    const existing = this.records.get(this.#key(input.scope));
-    if (existing !== undefined) {
-      return { kind: "existing", record: existing };
-    }
-    throw new Error("测试不涉及新占位");
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async complete(): Promise<boolean> {
-    return false;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async release(): Promise<boolean> {
-    if (this.failOn === "delete") {
-      throw new Error("delete 失败");
-    }
-    return false;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async markUncertain(): Promise<boolean> {
-    return false;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async get(scope: IdempotencyScope): Promise<IdempotencyRecord | null> {
+  get(scope: IdempotencyScope): IdempotencyRecord | null {
     return this.records.get(this.#key(scope)) ?? null;
-  }
-
-  /** 内存版"事务"：先快照，抛错就恢复。与 PG 的 BEGIN/ROLLBACK 语义等价。 */
-  async withTransaction<T>(run: () => Promise<T>): Promise<T> {
-    const snapshot = new Map(this.records);
-    try {
-      return await run();
-    } catch (error) {
-      this.records.clear();
-      for (const [key, value] of snapshot) {
-        this.records.set(key, value);
-      }
-      throw error;
-    }
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
@@ -103,60 +68,70 @@ class TestStore implements IdempotencyStore {
     });
   }
 
-  // ---- 人工核对专用的两步（PG 实现在同一个事务里做） ----
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async deleteUncertain(scope: IdempotencyScope): Promise<boolean> {
-    if (this.failOn === "delete") {
-      throw new Error("delete 失败");
+  /**
+   * 内存版事务：把三个操作绑定到同一个快照范围，抛错就整体恢复。
+   *
+   * 与 PG 的 BEGIN/ROLLBACK 语义等价。三个操作做成闭包而不是对外方法，
+   * 调用方只能通过 tx 改数据。
+   */
+  async withTransaction<T>(run: (tx: ReconcileTx) => Promise<T>): Promise<T> {
+    const snapshot = new Map(this.records);
+    const auditSnapshot = this.audits.length;
+    const tx: ReconcileTx = {
+      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+      deleteUncertain: (scope: IdempotencyScope): Promise<boolean> => {
+        if (this.failUpdate) {
+          throw new Error("delete 失败");
+        }
+        const key = this.#key(scope);
+        const existing = this.records.get(key);
+        if (existing?.state !== "uncertain") {
+          return Promise.resolve(false);
+        }
+        this.records.delete(key);
+        return Promise.resolve(true);
+      },
+      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+      markResolvedExecuted: (scope: IdempotencyScope, ttlMs: number): Promise<boolean> => {
+        if (this.failUpdate) {
+          throw new Error("update 失败");
+        }
+        const key = this.#key(scope);
+        const existing = this.records.get(key);
+        if (existing?.state !== "uncertain") {
+          return Promise.resolve(false);
+        }
+        const expiresAt = new Date(Date.now() + ttlMs);
+        this.records.set(key, {
+          ...existing,
+          state: "resolved_executed",
+          response: null,
+          // B-1 数据层兜底：locked_until 与 expires_at 一起推后
+          lockedUntil: expiresAt,
+          expiresAt,
+        });
+        return Promise.resolve(true);
+      },
+      // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
+      recordAudit: (input: AuditRecordInput): Promise<void> => {
+        if (this.failAudit) {
+          return Promise.reject(new Error("审计写失败"));
+        }
+        this.audits.push(input);
+        return Promise.resolve();
+      },
+    };
+
+    try {
+      return await run(tx);
+    } catch (error) {
+      this.records.clear();
+      for (const [key, value] of snapshot) {
+        this.records.set(key, value);
+      }
+      this.audits.length = auditSnapshot;
+      throw error;
     }
-    const key = this.#key(scope);
-    const existing = this.records.get(key);
-    if (existing?.state !== "uncertain") {
-      return false;
-    }
-    this.records.delete(key);
-    return true;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async markResolvedExecuted(scope: IdempotencyScope, ttlMs: number): Promise<boolean> {
-    const key = this.#key(scope);
-    const existing = this.records.get(key);
-    if (existing?.state !== "uncertain") {
-      return false;
-    }
-    this.records.set(key, {
-      ...existing,
-      state: "resolved_executed",
-      response: null,
-      expiresAt: new Date(Date.now() + ttlMs),
-    });
-    return true;
-  }
-}
-
-class TestAudit implements AuditSink {
-  readonly written: AuditRecordInput[] = [];
-  fail = false;
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async record(input: AuditRecordInput): Promise<never> {
-    if (this.fail) {
-      throw new Error("审计写失败");
-    }
-    this.written.push(input);
-    // 返回一个形状够用的对象即可，测试只关心 input
-    return input as never;
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async findByTrace(): Promise<never[]> {
-    return [];
-  }
-
-  // eslint-disable-next-line @typescript-eslint/require-await -- 接口要求 Promise
-  async list(): Promise<never[]> {
-    return [];
   }
 }
 
@@ -181,6 +156,10 @@ function uncertainRecord(overrides: Partial<IdempotencyRecord> = {}): Idempotenc
     ...overrides,
   };
 }
+
+const BY = "alice";
+const NOTE = "上游确认没有执行";
+const OS_USER = "deploy";
 
 describe("reconcileList", () => {
   it("只列出 uncertain 与已过期的 in_progress", async () => {
@@ -218,7 +197,6 @@ describe("reconcileList", () => {
     const row = rows[0];
 
     expect(row).toBeDefined();
-    // 字段集合固定：多一个字段都算泄露面
     expect(Object.keys(row ?? {}).sort()).toEqual([
       "actorId",
       "capabilityId",
@@ -228,8 +206,7 @@ describe("reconcileList", () => {
       "requestDigest",
       "traceId",
     ]);
-    // 绝不能出现响应内容或入参。
-    // 注意不能直接断言"不含 note"——capabilityId 本身就叫 update_note。
+    // 注意不能直接断言"不含 note"——capabilityId 本身就叫 update_note
     const serialized = JSON.stringify(row);
     expect(serialized).not.toContain("new_version");
     expect(serialized).not.toContain("customer_id");
@@ -255,139 +232,265 @@ describe("reconcileList", () => {
     const rows = await reconcileList(store, { orgId: "org-demo", olderThanDays: 7 });
     expect(rows.map((row) => row.idempotencyKey)).toEqual(["old"]);
   });
+
+  it("olderThanDays 非法（NaN / 负数 / 小数）直接报错", async () => {
+    const store = new TestStore();
+
+    for (const value of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      await expect(reconcileList(store, { olderThanDays: value }), String(value)).rejects.toThrow(
+        /older-than/,
+      );
+    }
+  });
 });
 
 describe("reconcileResolve：not-executed", () => {
   it("删除记录，并写一条 MANUAL_RESOLVE_NOT_EXECUTED 审计", async () => {
     const store = new TestStore();
-    const audit = new TestAudit();
     store.seed(uncertainRecord());
 
     const result = await reconcileResolve({
       store,
-      audit,
       scope: SCOPE,
       as: "not-executed",
-      by: "alice",
-      note: "上游确认没有执行",
+      by: BY,
+      note: NOTE,
+      osUser: OS_USER,
     });
 
     expect(result.applied).toBe(true);
-    expect(await store.get(SCOPE)).toBeNull();
-    expect(audit.written).toHaveLength(1);
-    expect(audit.written[0]?.reasonCode).toBe("MANUAL_RESOLVE_NOT_EXECUTED");
-    expect(audit.written[0]?.actorId).toBe("alice");
-    expect(audit.written[0]?.operation).toBe("reconcile");
-    expect(audit.written[0]?.reasonDetail).toContain("alice");
+    expect(store.get(SCOPE)).toBeNull();
+    expect(store.audits).toHaveLength(1);
+    expect(store.audits[0]?.reasonCode).toBe("MANUAL_RESOLVE_NOT_EXECUTED");
+    expect(store.audits[0]?.actorId).toBe(BY);
+    expect(store.audits[0]?.operation).toBe("reconcile");
+    // M-7②：固定格式，by / os_user / note 三段都在
+    expect(store.audits[0]?.reasonDetail).toBe(`by=${BY}; os_user=${OS_USER}; note=${NOTE}`);
   });
 
   it("非 uncertain 状态一律拒绝，不删不改", async () => {
     for (const state of ["succeeded", "in_progress", "resolved_executed"] as const) {
       const store = new TestStore();
-      const audit = new TestAudit();
       store.seed(uncertainRecord({ state }));
 
       const result = await reconcileResolve({
         store,
-        audit,
         scope: SCOPE,
         as: "not-executed",
-        by: "alice",
-        note: "x",
+        by: BY,
+        note: NOTE,
+        osUser: OS_USER,
       });
 
       expect(result.applied, state).toBe(false);
-      expect((await store.get(SCOPE))?.state, state).toBe(state);
-      expect(audit.written, state).toHaveLength(0);
+      expect(store.get(SCOPE)?.state, state).toBe(state);
+      expect(store.audits, state).toHaveLength(0);
     }
   });
 });
 
 describe("reconcileResolve：executed", () => {
-  it("改成 resolved_executed 并把 expires_at 推到 24 小时后", async () => {
+  it("改成 resolved_executed，并把 expires_at 与 locked_until 一起推后（B-1 数据层兜底）", async () => {
     const store = new TestStore();
-    const audit = new TestAudit();
     store.seed(uncertainRecord());
 
     const before = Date.now();
     const result = await reconcileResolve({
       store,
-      audit,
       scope: SCOPE,
       as: "executed",
-      by: "alice",
-      note: "上游确认已写入",
+      by: BY,
+      note: NOTE,
+      osUser: OS_USER,
     });
 
     expect(result.applied).toBe(true);
-    const record = await store.get(SCOPE);
+    const record = store.get(SCOPE);
     expect(record?.state).toBe("resolved_executed");
     expect(record?.expiresAt.getTime()).toBeGreaterThanOrEqual(before + 23 * 3_600_000);
-    expect(audit.written[0]?.reasonCode).toBe("MANUAL_RESOLVE_EXECUTED");
+    // 关键：locked_until 必须与 expires_at 一致，否则旧代码会把它当成
+    // "租约已过期的 in_progress"，进入 markUncertain → 重读 → 递归（B-1）
+    expect(record?.lockedUntil.getTime()).toBe(record?.expiresAt.getTime());
+    expect(store.audits[0]?.reasonCode).toBe("MANUAL_RESOLVE_EXECUTED");
   });
 });
 
 describe("reconcileResolve：审计写失败则整体回滚", () => {
   it("not-executed：审计失败时不删除记录", async () => {
     const store = new TestStore();
-    const audit = new TestAudit();
-    audit.fail = true;
+    store.failAudit = true;
     store.seed(uncertainRecord());
 
     await expect(
       reconcileResolve({
         store,
-        audit,
         scope: SCOPE,
         as: "not-executed",
-        by: "alice",
-        note: "x",
+        by: BY,
+        note: NOTE,
+        osUser: OS_USER,
       }),
     ).rejects.toThrow(/审计/);
 
-    const record = await store.get(SCOPE);
-    expect(record?.state).toBe("uncertain");
+    expect(store.get(SCOPE)?.state).toBe("uncertain");
+    expect(store.audits).toHaveLength(0);
   });
 
   it("executed：审计失败时状态不变", async () => {
     const store = new TestStore();
-    const audit = new TestAudit();
-    audit.fail = true;
+    store.failAudit = true;
     store.seed(uncertainRecord());
 
-    await expect(
-      reconcileResolve({ store, audit, scope: SCOPE, as: "executed", by: "alice", note: "x" }),
-    ).rejects.toThrow(/审计/);
-
-    expect((await store.get(SCOPE))?.state).toBe("uncertain");
-  });
-});
-
-describe("reconcileResolve：入参校验", () => {
-  it("by 与 note 必填，note 最长 500", async () => {
-    const store = new TestStore();
-    const audit = new TestAudit();
-    store.seed(uncertainRecord());
-
-    await expect(
-      reconcileResolve({ store, audit, scope: SCOPE, as: "executed", by: "", note: "x" }),
-    ).rejects.toThrow(/by/);
-    await expect(
-      reconcileResolve({ store, audit, scope: SCOPE, as: "executed", by: "alice", note: "" }),
-    ).rejects.toThrow(/note/);
     await expect(
       reconcileResolve({
         store,
-        audit,
         scope: SCOPE,
         as: "executed",
-        by: "alice",
-        note: "x".repeat(501),
+        by: BY,
+        note: NOTE,
+        osUser: OS_USER,
       }),
-    ).rejects.toThrow(/500/);
+    ).rejects.toThrow(/审计/);
 
-    // 校验失败时记录原封不动
-    expect((await store.get(SCOPE))?.state).toBe("uncertain");
-    expect(audit.written).toHaveLength(0);
+    expect(store.get(SCOPE)?.state).toBe("uncertain");
+  });
+
+  it("改记录本身失败时也回滚，审计不会被写进去", async () => {
+    const store = new TestStore();
+    store.failUpdate = true;
+    store.seed(uncertainRecord());
+
+    await expect(
+      reconcileResolve({
+        store,
+        scope: SCOPE,
+        as: "executed",
+        by: BY,
+        note: NOTE,
+        osUser: OS_USER,
+      }),
+    ).rejects.toThrow(/update/);
+
+    expect(store.get(SCOPE)?.state).toBe("uncertain");
+    expect(store.audits).toHaveLength(0);
+  });
+});
+
+describe("reconcileResolve：入参校验（M-7）", () => {
+  it("by / note 必填", async () => {
+    const store = new TestStore();
+    store.seed(uncertainRecord());
+
+    await expect(
+      reconcileResolve({ store, scope: SCOPE, as: "executed", by: "", note: NOTE, osUser: OS_USER }),
+    ).rejects.toThrow(/by/);
+    await expect(
+      reconcileResolve({ store, scope: SCOPE, as: "executed", by: BY, note: "", osUser: OS_USER }),
+    ).rejects.toThrow(/note/);
+
+    expect(store.get(SCOPE)?.state).toBe("uncertain");
+    expect(store.audits).toHaveLength(0);
+  });
+
+  it("note 上限是 400（从 500 降下来）", async () => {
+    const store = new TestStore();
+    store.seed(uncertainRecord());
+
+    expect(RECONCILE_NOTE_MAX_LENGTH).toBe(400);
+    await expect(
+      reconcileResolve({
+        store,
+        scope: SCOPE,
+        as: "executed",
+        by: BY,
+        note: "x".repeat(401),
+        osUser: OS_USER,
+      }),
+    ).rejects.toThrow(/400/);
+
+    // 恰好 400 可以通过（总长不超 500）
+    await expect(
+      reconcileResolve({
+        store,
+        scope: SCOPE,
+        as: "executed",
+        by: BY,
+        note: "x".repeat(400),
+        osUser: OS_USER,
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it("by 上限 64 且只允许 [A-Za-z0-9._@-]", async () => {
+    const store = new TestStore();
+    store.seed(uncertainRecord());
+
+    expect(RECONCILE_BY_MAX_LENGTH).toBe(64);
+    for (const by of ["x".repeat(65), "has space", "有中文", "semi;colon", "new\nline"]) {
+      await expect(
+        reconcileResolve({ store, scope: SCOPE, as: "executed", by, note: NOTE, osUser: OS_USER }),
+        JSON.stringify(by),
+      ).rejects.toThrow(/by/);
+    }
+
+    // 允许的字符集可以通过
+    await expect(
+      reconcileResolve({
+        store,
+        scope: SCOPE,
+        as: "executed",
+        by: "ops.alice_1@corp-x",
+        note: NOTE,
+        osUser: OS_USER,
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it("reason_detail 超过 500 时直接报错，而不是拼接后截断", async () => {
+    const store = new TestStore();
+    store.seed(uncertainRecord());
+
+    // by 64 + os_user 64 + note 400 → 3+64+10+64+7+400 = 548 > 500
+    const error = await reconcileResolve({
+      store,
+      scope: SCOPE,
+      as: "executed",
+      by: "b".repeat(64),
+      note: "n".repeat(400),
+      osUser: "o".repeat(64),
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("500");
+    // 回滚：记录不变，没有审计
+    expect(store.get(SCOPE)?.state).toBe("uncertain");
+    expect(store.audits).toHaveLength(0);
+  });
+
+  it("os_user 截到 64；缺失时记 unknown", async () => {
+    const store = new TestStore();
+    store.seed(uncertainRecord({ scope: { ...SCOPE, idempotencyKey: "k-os" } }));
+
+    const long = await reconcileResolve({
+      store,
+      scope: { ...SCOPE, idempotencyKey: "k-os" },
+      as: "executed",
+      by: BY,
+      note: NOTE,
+      osUser: "o".repeat(80),
+    });
+    expect(long.operator.osUser).toHaveLength(64);
+    expect(store.audits.at(-1)?.reasonDetail).toContain(`os_user=${"o".repeat(64)}`);
+
+    store.seed(uncertainRecord({ scope: { ...SCOPE, idempotencyKey: "k-none" } }));
+    const none = await reconcileResolve({
+      store,
+      scope: { ...SCOPE, idempotencyKey: "k-none" },
+      as: "executed",
+      by: BY,
+      note: NOTE,
+      osUser: undefined,
+    });
+    expect(none.operator.osUser).toBe("unknown");
   });
 });
