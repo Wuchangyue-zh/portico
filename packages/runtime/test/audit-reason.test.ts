@@ -115,8 +115,8 @@ async function eventsOf(
 }
 
 describe("AUDIT_REASON_CODES 清单本身", () => {
-  it("12 个取值，全部符合数据库的 CHECK 正则", () => {
-    expect(AUDIT_REASON_CODE_VALUES.size).toBe(12);
+  it("14 个取值，全部符合数据库的 CHECK 正则", () => {
+    expect(AUDIT_REASON_CODE_VALUES.size).toBe(14);
     for (const code of AUDIT_REASON_CODE_VALUES) {
       expect(AUDIT_REASON_CODE_PATTERN.test(code), code).toBe(true);
     }

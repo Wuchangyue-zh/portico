@@ -358,6 +358,11 @@ interface QueryTarget {
   query(text: string, values?: unknown[]): Promise<unknown>;
 }
 
+/** 用给定连接（通常是事务里的那条）写一条 Console 操作审计。 */
+export async function recordAdminEventWith(target: QueryTarget, now: Date, input: AdminEventInput): Promise<void> {
+  await insertAdminEvent(target, now, input);
+}
+
 async function insertAdminEvent(target: QueryTarget, now: Date, input: AdminEventInput): Promise<void> {
   await target.query(
     `INSERT INTO admin_events (event_id, occurred_at, org_id, admin_subject_id, action, target, detail, trace_id)

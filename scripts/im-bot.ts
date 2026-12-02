@@ -15,12 +15,15 @@ import {
   BotService,
   CachedDirectory,
   McpPorticoConnector,
+  PolicyDirectory,
   OpenAiCompatibleChatModel,
   WecomApi,
   createBotHttpServer,
   parseBotConfig,
 } from "@portico/im-bot";
-import type { BotConfig } from "@portico/im-bot";
+import type { BotConfig, IdentityDirectory } from "@portico/im-bot";
+import { RefreshingPolicySource } from "@portico/runtime";
+import { PostgresPolicyLoader, StorePool, preflight, redactConnectionError } from "@portico/store-postgres";
 
 const log = (line: string): void => {
   console.error(line);
@@ -46,6 +49,32 @@ async function run(): Promise<number> {
     return 1;
   }
 
+  // 身份目录：code 模式用静态表（加缓存）；db 模式读数据库，每 10 秒刷新（Console 设计 §5.3）
+  let directory: IdentityDirectory;
+  let directorySize: number;
+  let pool: StorePool | null = null;
+  let policy: RefreshingPolicySource | null = null;
+  if (config.policySource === "db") {
+    const databaseUrl = config.databaseUrl ?? "";
+    pool = new StorePool({ connectionString: databaseUrl, max: 2, applicationName: "portico-im-bot" });
+    try {
+      await preflight(pool, { schema: pool.schema, env: process.env });
+      policy = await RefreshingPolicySource.start(new PostgresPolicyLoader(pool, config.orgId), { log });
+    } catch (error) {
+      console.error(`加载员工目录失败：${redactConnectionError(error, databaseUrl).message}`);
+      await pool.close();
+      return 1;
+    }
+    directory = new PolicyDirectory(policy);
+    directorySize = policy.current().accounts.size;
+  } else if (config.directory !== null) {
+    directory = new CachedDirectory(config.directory);
+    directorySize = config.directory.size;
+  } else {
+    console.error("缺少身份目录配置");
+    return 1;
+  }
+
   const wecom = new WecomApi({
     corpId: config.wecom.corpId,
     agentId: config.wecom.agentId,
@@ -58,7 +87,7 @@ async function run(): Promise<number> {
     log,
   });
   const bot = new BotService({
-    directory: new CachedDirectory(config.directory),
+    directory,
     agent,
     messenger: wecom,
     log,
@@ -81,7 +110,8 @@ async function run(): Promise<number> {
       event: "bot.listening",
       host: config.host,
       port: config.port,
-      directory_entries: config.directory.size,
+      policy_source: config.policySource,
+      directory_entries: directorySize,
     }),
   );
 
@@ -96,6 +126,8 @@ async function run(): Promise<number> {
     });
   });
   await http.drain();
+  policy?.close();
+  await pool?.close();
   return 0;
 }
 

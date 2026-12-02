@@ -4,6 +4,9 @@
 import { exportJWK, generateKeyPair } from "jose";
 import type { JWK } from "jose";
 
+import { policySourceModeFromEnv } from "@portico/runtime";
+import type { PolicySourceMode } from "@portico/runtime";
+
 import { parseStaticDirectory } from "./directory.ts";
 import type { StaticDirectory } from "./directory.ts";
 import { decodeAesKey } from "./wecom/crypto.ts";
@@ -28,7 +31,17 @@ export interface BotConfig {
   readonly signingKey: JWK;
   readonly issuer: string;
   readonly audience: string;
-  readonly directory: StaticDirectory;
+  /**
+   * 身份目录从哪里来（Console 设计 §4）：
+   *   - code：`PORTICO_BOT_DIRECTORY` 里的静态表；
+   *   - db：数据库（需要 `PORTICO_DATABASE_URL`），此时**不能**再配静态表，免得两份数据不知道以哪份为准。
+   */
+  readonly policySource: PolicySourceMode;
+  /** code 模式才有。 */
+  readonly directory: StaticDirectory | null;
+  /** db 模式才有。 */
+  readonly databaseUrl: string | null;
+  readonly orgId: string;
   readonly porticoUrl: string;
   readonly llm: { readonly baseUrl: string; readonly model: string; readonly credential: string };
 }
@@ -76,12 +89,29 @@ export function parseBotConfig(env: Env): BotConfig {
     throw new BotConfigError("PORTICO_BOT_SIGNING_KEY 必须是 JWK 对象");
   }
 
-  let directory: StaticDirectory;
+  let policySource: PolicySourceMode;
   try {
-    directory = parseStaticDirectory(env["PORTICO_BOT_DIRECTORY"]);
+    policySource = policySourceModeFromEnv(env);
   } catch (error) {
-    throw new BotConfigError(error instanceof Error ? error.message : "PORTICO_BOT_DIRECTORY 不合规");
+    throw new BotConfigError(error instanceof Error ? error.message : "PORTICO_POLICY_SOURCE 不合规");
   }
+
+  let directory: StaticDirectory | null = null;
+  let databaseUrl: string | null = null;
+  if (policySource === "db") {
+    if ((env["PORTICO_BOT_DIRECTORY"]?.trim() ?? "") !== "") {
+      throw new BotConfigError("PORTICO_POLICY_SOURCE=db 时不能再配置 PORTICO_BOT_DIRECTORY：员工以数据库为准，请删掉这一项");
+    }
+    databaseUrl = required(env, "PORTICO_DATABASE_URL");
+  } else {
+    try {
+      directory = parseStaticDirectory(env["PORTICO_BOT_DIRECTORY"]);
+    } catch (error) {
+      throw new BotConfigError(error instanceof Error ? error.message : "PORTICO_BOT_DIRECTORY 不合规");
+    }
+  }
+
+  const orgId = env["PORTICO_ORG_ID"]?.trim() ?? "";
 
   const host = env["PORTICO_BOT_HOST"]?.trim() ?? "";
   return {
@@ -97,7 +127,10 @@ export function parseBotConfig(env: Env): BotConfig {
     signingKey,
     issuer: required(env, "PORTICO_ASSERTION_ISSUER"),
     audience: required(env, "PORTICO_ASSERTION_AUDIENCE"),
+    policySource,
     directory,
+    databaseUrl,
+    orgId: orgId === "" ? "org-demo" : orgId,
     porticoUrl: required(env, "PORTICO_BOT_PORTICO_URL"),
     llm: {
       baseUrl: required(env, "PORTICO_LLM_BASE_URL"),

@@ -61,7 +61,8 @@ describe("parseBotConfig", () => {
     expect(config.host).toBe("127.0.0.1");
     expect(config.port).toBe(8100);
     expect(config.wecom.aesKey.length).toBe(32);
-    expect(config.directory.size).toBe(1);
+    expect(config.directory?.size).toBe(1);
+    expect(config.policySource).toBe("code");
   });
 
   it("缺任何一项：报变量名", async () => {
@@ -71,6 +72,19 @@ describe("parseBotConfig", () => {
       Reflect.deleteProperty(partial, name);
       expect(() => parseBotConfig(partial), name).toThrow(name);
     }
+  });
+
+  it("db 模式：不能再配静态目录，需要数据库连接串", async () => {
+    const env = await fullEnv();
+    expect(() => parseBotConfig({ ...env, PORTICO_POLICY_SOURCE: "db" })).toThrow(/不能再配置 PORTICO_BOT_DIRECTORY/);
+    const withoutDirectory: Record<string, string> = { ...env, PORTICO_POLICY_SOURCE: "db" };
+    Reflect.deleteProperty(withoutDirectory, "PORTICO_BOT_DIRECTORY");
+    expect(() => parseBotConfig(withoutDirectory)).toThrow(/PORTICO_DATABASE_URL/);
+    const config = parseBotConfig({ ...withoutDirectory, PORTICO_DATABASE_URL: "postgresql://u@127.0.0.1:5432/portico" });
+    expect(config.policySource).toBe("db");
+    expect(config.directory).toBeNull();
+    expect(config.orgId).toBe("org-demo");
+    expect(() => parseBotConfig({ ...env, PORTICO_POLICY_SOURCE: "file" })).toThrow(/PORTICO_POLICY_SOURCE/);
   });
 
   it("值不合规时，错误信息不回显任何值", async () => {

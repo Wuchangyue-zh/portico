@@ -15,10 +15,11 @@ import {
   GroupPolicy,
   IdentityBridge,
   LocalGateway,
+  PolicyGuard,
   PorticoMcpApp,
   createAuthenticator,
 } from "@portico/runtime";
-import type { AuditSink, AuthConfig, IdempotencyStore } from "@portico/runtime";
+import type { AuditSink, AuthConfig, IdempotencyStore, PolicySource } from "@portico/runtime";
 import { loadContracts } from "@portico/contract";
 
 import { dirname, join, resolve } from "node:path";
@@ -70,6 +71,11 @@ export interface DemoAppOptions {
     readonly audit: AuditSink;
     readonly idempotency: IdempotencyStore;
   };
+  /**
+   * 策略来源（Console 设计 §4）。缺省用代码里的 {@link buildGroupPolicies}，
+   * 组成员关系由调用方带来；给了 db 来源时，员工、组、停用名单都以库为准。
+   */
+  readonly policy?: PolicySource;
 }
 
 /**
@@ -92,15 +98,19 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
   adapters.register(new MockErpAdapter());
   adapters.register(new MockCrmAdapter());
 
+  const policy = options.policy;
   const gateway = new LocalGateway(
     registry,
     adapters,
     options.stores?.audit ?? new Auditor(),
     options.stores?.idempotency ?? new MemoryIdempotencyStore(),
+    policy === undefined ? {} : { accessGuard: new PolicyGuard(policy) },
   );
-  const bridge = new IdentityBridge(buildGroupPolicies(), {
-    orgId: options.orgId ?? "org-demo",
-  });
+  const orgId = options.orgId ?? "org-demo";
+  const bridge =
+    policy === undefined
+      ? new IdentityBridge(buildGroupPolicies(), { orgId })
+      : IdentityBridge.fromSource(policy, { orgId });
 
   const credentials =
     options.auth !== undefined

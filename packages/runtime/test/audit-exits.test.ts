@@ -40,6 +40,7 @@ import {
   type IdempotencyScope,
   type IdempotencyState,
   type IdempotencyStore,
+  type AccessGuard,
 } from "../src/index.ts";
 import { EXAMPLES, NOV_RANGE, actorFor, makeIdp } from "./fixtures.ts";
 
@@ -189,6 +190,8 @@ interface WorldOptions {
   /** false 表示不注册 ERP 适配器（制造"适配器缺失"）。 */
   readonly registerErpAdapter?: boolean;
   readonly store?: IdempotencyStore;
+  /** 停用名单（出口 26）。 */
+  readonly guard?: AccessGuard;
 }
 
 interface World {
@@ -221,7 +224,12 @@ function makeWorld(options: WorldOptions = {}): World {
 
   const audit = new MemoryAuditSink();
   const store = options.store ?? new MemoryIdempotencyStore();
-  return { gateway: new LocalGateway(registry, adapters, audit, store), audit, crm, erp };
+  return {
+    gateway: new LocalGateway(registry, adapters, audit, store, options.guard === undefined ? {} : { accessGuard: options.guard }),
+    audit,
+    crm,
+    erp,
+  };
 }
 
 /** 跑一个场景：这次调用新写入的审计事件，加上它抛出的错误。 */
@@ -602,6 +610,33 @@ function scenarios(): Scenario[] {
         return outcomeOf(world, () =>
           world.gateway.invoke(intern(), CRM_ID, NOTE, { idempotencyKey: "e24" }),
         );
+      },
+    },
+    {
+      exits: [26],
+      name: "停用名单：员工已停用",
+      errorContains: "未开通或已被停用",
+      expect: (event) => event.reasonCode === "SUBJECT_DISABLED" && event.decision === "deny",
+      run: async () => {
+        const guard: AccessGuard = {
+          check: () => ({ reasonCode: "SUBJECT_DISABLED", message: "你的账号未开通或已被停用" }),
+        };
+        const world = makeWorld({ guard });
+        return outcomeOf(world, () => world.gateway.invoke(south(), ERP_ID, NOV_RANGE));
+      },
+    },
+    {
+      exits: [26],
+      name: "停用名单：能力已停用",
+      errorContains: "已被管理员临时停用",
+      expect: (event) => event.reasonCode === "CAPABILITY_DISABLED" && event.decision === "deny",
+      run: async () => {
+        const guard: AccessGuard = {
+          check: (_actor, capabilityId) =>
+            capabilityId === CRM_ID ? { reasonCode: "CAPABILITY_DISABLED", message: "该能力已被管理员临时停用" } : null,
+        };
+        const world = makeWorld({ guard });
+        return outcomeOf(world, () => world.gateway.invoke(south(), CRM_ID, NOTE, { idempotencyKey: "e26" }));
       },
     },
     {

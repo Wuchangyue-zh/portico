@@ -18,5 +18,9 @@
   "dependencies": {
     "@portico/runtime": "workspace:*",
     "@portico/store-postgres": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.15.6",
+    "@portico/mock-legacy": "workspace:*"
   }
 }

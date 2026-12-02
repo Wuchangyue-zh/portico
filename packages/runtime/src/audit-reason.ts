@@ -36,6 +36,10 @@ export const AUDIT_REASON_CODES = {
   MANUAL_RESOLVE_EXECUTED: "MANUAL_RESOLVE_EXECUTED",
   /** 人工核对结论：上游没有执行（§16.3）。 */
   MANUAL_RESOLVE_NOT_EXECUTED: "MANUAL_RESOLVE_NOT_EXECUTED",
+  /** 员工未登记或已被停用（db 策略来源，Console 设计 §5.3）。 */
+  SUBJECT_DISABLED: "SUBJECT_DISABLED",
+  /** 能力被管理员临时停用（Console 设计 §5.4）。 */
+  CAPABILITY_DISABLED: "CAPABILITY_DISABLED",
 } as const;
 
 export type AuditReasonCode = (typeof AUDIT_REASON_CODES)[keyof typeof AUDIT_REASON_CODES];
@@ -73,7 +77,7 @@ export function isAuditReasonCode(value: string): value is AuditReasonCode {
 /**
  * 把平台错误码映射成审计原因码。
  *
- * 两者不是一一对应（原因码清单是固定的 12 个），映射规则：
+ * 两者不是一一对应（原因码清单是固定的 14 个），映射规则：
  *   - `VERSION_CONFLICT` → `VALIDATION_ERROR`：版本过期是调用方的输入问题，
  *     处置方式与入参不合法相同（重新读取后重试）；
  *   - `RATE_LIMITED` → `UPSTREAM_UNAVAILABLE`：都是"稍后重试"；

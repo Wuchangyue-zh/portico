@@ -11,5 +11,6 @@ export * from "./idempotency.ts";
 export * from "./reconcile.ts";
 export * from "./retention.ts";
 export * from "./config.ts";
+export * from "./policy.ts";
 
 export const PACKAGE_ID = "@portico/store-postgres" as const;

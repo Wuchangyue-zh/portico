@@ -287,6 +287,23 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
    - **不要和机器人回调共用公网入口。**
 6. 生产环境（`PORTICO_ENV=production`）默认关闭一次性登录链接。确实需要时设 `PORTICO_CONSOLE_ALLOW_LOGIN_LINK=1`，用完再关掉。
 
+## 4.4 员工与权限改由数据库管理（`PORTICO_POLICY_SOURCE=db`）
+
+默认是 `code`：组权限写在代码里，机器人的员工表写在 `.env` 的 `PORTICO_BOT_DIRECTORY` 里。改成 `db` 后，这些都以数据库为准，停用员工、把人移出组、停用能力都会在 **10 秒内**生效。
+
+1. 执行 `pnpm db:migrate`，把库升级到 6。（库升级后，旧版本的进程重启时会拒绝启动，所以要和升级代码放在同一个维护窗口里做。）
+2. 准备策略文件，格式参考 `examples/mock-legacy/policy.demo.json`：每个员工要填工号、姓名、所属组，以及 `accounts.wecom`（企业微信 userid）。然后执行 `pnpm console:import <文件>` 先预览，确认无误后加 `--apply` 再执行一次。这个命令只能用于首次导入。
+3. 在 Runtime 和 im-bot 的环境变量里都设置 `PORTICO_POLICY_SOURCE=db`。im-bot 还需要 `PORTICO_DATABASE_URL`，并且**删掉** `PORTICO_BOT_DIRECTORY`，否则启动时会报错。
+4. 重启两个服务。日志里应能看到 `策略来源：数据库（db，版本 N）`。
+5. 日常操作：
+   - 停用或恢复员工：`pnpm console:subject <工号> disable` / `pnpm console:subject <工号> enable`
+   - 停用或恢复能力：`pnpm console:capability <能力ID> disable <原因>` / `pnpm console:capability <能力ID> enable`
+   - 查看当前策略：`pnpm console:export`
+
+   每次改动都会留下快照，并写入 Console 操作记录。
+
+**注意**：db 模式下，机器人签发的断言里带的组会被忽略，组成员关系只认数据库。员工在库里不存在，或者已被停用，所有调用都会被拒绝。
+
 ## 5. 已知的坑
 
 | 坑 | 说明 |

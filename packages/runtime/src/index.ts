@@ -6,6 +6,8 @@
 export * from "./errors.ts";
 export * from "./identity.ts";
 export * from "./policy.ts";
+// 策略来源与停用名单（Console 设计 §4 / §5）
+export * from "./policy-source.ts";
 export * from "./adapter.ts";
 export * from "./registry.ts";
 export * from "./gateway.ts";
