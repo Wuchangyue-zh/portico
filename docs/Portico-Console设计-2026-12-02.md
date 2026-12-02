@@ -1,0 +1,236 @@
+# Portico Console 设计
+
+- 日期：2026-12-02
+- 状态：**提议，待评审**，暂不写代码
+- 关联：[V1.2 规划](Portico-规划修订-V1.2-2026-11-26.md) §3（四层形态中的"控制"层）、§8 M2；[持久化设计](Portico-持久化设计-2026-11-30.md)；[认证设计](Portico-认证设计-2026-12-01.md)
+
+## 1. 为什么现在只写设计，不写代码
+
+现在管理员要做的事都靠手工完成：
+
+| 要做的事 | 现在怎么做 | 问题 |
+|---|---|---|
+| 谁能用机器人、对应哪个工号 | `.env` 里的 `PORTICO_BOT_DIRECTORY`（一段 JSON） | 改一次要重启；没有改动记录；JSON 写错整个服务起不来 |
+| 每个组能用哪些能力、能看哪些数据 | 代码里的 `buildGroupPolicies()` | 改权限要改代码、重新部署 |
+| 查审计 | 直接查库，或用 `pnpm db:uncertain` | 只有工程师能查，IT 和业务负责人看不到 |
+| 结果不确定的写操作 | 命令行 `db:uncertain list / resolve` | 同上 |
+| 临时下线一个能力 | 改契约文件、重新部署 | 出事时太慢 |
+
+试点阶段只有几个人，手工方式还能应付。但 **M1 的验收标准"越权 0 次、能追溯到员工本人"需要拿得出给人看的证据**，M2 的"勾选矩阵 + 审计查看"也写进了里程碑。所以设计先定下来，等真实链路跑通后再按 §11 的顺序实现。
+
+## 2. 范围
+
+**做（MVP）：**
+1. 审计查看（只读）
+2. 员工与组：取代 `PORTICO_BOT_DIRECTORY`
+3. 角色 × 能力勾选矩阵，以及每个组的数据范围：取代 `buildGroupPolicies()`
+4. 授权模拟：看某个员工对某个能力"会不会被放行、范围是什么"，**不调用旧系统**
+5. 能力紧急停用与恢复
+6. 结果不确定的写操作的人工核对，与 CLI 功能相同
+7. Console 自身的操作审计
+
+**不做：**
+- **不做账号体系、不做 IdP。**登录借用企业微信（§6）。
+- **不在界面上编辑契约。**契约是代码的一部分：要有版本、要走代码评审、要跑回归测试。Console 只负责显示契约和控制它是否启用（§5.4）。契约审核页放到 Connect 那一层再做（V1.2 C-02）。
+- **不展示旧系统的业务数据。**Console 只展示"谁、什么时候、调了什么、结果如何"，不展示订单内容。否则管理员就能借 Console 看到员工能看的数据，这本身就是一个越权通道。
+- 不做多租户运营后台、不做计费。
+
+## 3. 用户与权限
+
+Console 有自己的三种角色，互相分离：
+
+| 角色 | 能做什么 | 不能做什么 |
+|---|---|---|
+| `auditor` 审计员 | 查看审计、导出、查看 Console 操作记录 | 不能改任何配置 |
+| `admin` 管理员 | 管员工、组、权限矩阵；停用/恢复能力；授权模拟 | **不能**删改审计；**不能**给自己授予 Console 角色 |
+| `operator` 运维 | 核对结果不确定的写操作 | 不能改权限 |
+
+- Console 角色的授予只走命令行 `pnpm console:grant <工号> <角色>`，要在服务器上执行。这样一个被盗的 admin 会话没法给自己或同伙升级。
+- 一个人可以同时拥有多个角色。试点阶段通常就是你自己一个人兼任全部角色。
+- 第一个管理员同样用这条命令创建，不需要任何"默认密码"。
+
+## 4. 架构
+
+```text
+浏览器 ──HTTPS(反代)──▶ Console 服务（新包 @portico/console，独立端口 8200）
+                          │  读写
+                          ▼
+                     PostgreSQL（portico schema）
+                     ▲                    ▲
+          读取员工与组 │                    │ 读取组权限、停用名单、能力状态
+                     │                    │
+                im-bot 服务            Runtime（MCP 服务）
+```
+
+**决定与理由：**
+
+1. **独立进程、独立端口，不挂在 MCP 服务上。**MCP 服务是数据通道，要对 AI 客户端开放；Console 是管理通道，只给少数人用。放在同一个监听口上，MCP 那边任何一个解析漏洞都会直接暴露管理接口；分开后，两边可以有不同的网络策略（例如 Console 只允许内网访问）。代码仍在同一个仓库、同一个 monorepo 里。默认只监听 `127.0.0.1`。
+2. **服务端直接渲染 HTML，不引入前端框架，也不加构建步骤。**项目的约定是"源码由 Node 直接运行"。上 React 或 Vue 就要引入打包工具，CI、Dockerfile、依赖许可证清单都会跟着变复杂。Console 是表单加表格，服务端渲染够用。少量交互（如勾选矩阵的"未保存"提示）用一个静态 JS 文件实现，不写内联脚本，配合严格的 CSP（§7）。
+   - 代价：交互体验比单页应用朴素。等页面多到服务端渲染撑不住时再评估，届时前端单独成包，不影响后端。
+3. **数据库是员工、组、权限的唯一来源。**im-bot 和 Runtime 都从库里读，Console 是唯一的写入方，不再有"`.env` 一份、代码一份"的情况。
+4. **代码里的策略继续保留，用于测试和演示。**新增 `PORTICO_POLICY_SOURCE=code|db`：默认 `code`（现有 800 多项测试和 `pnpm demo` 不受影响），试点和生产环境用 `db`。
+
+## 5. 数据模型（迁移 0005）
+
+新增的表都在 `portico` schema 下，全部带 `org_id`。**0001 到 0004 不改。**
+
+```sql
+-- 员工：平台账号 → 旧系统工号
+employees (
+  org_id, platform ('wecom'|'dingtalk'), platform_user_id,
+  subject_id, display_name, status ('active'|'disabled'),
+  created_at, updated_at,
+  PRIMARY KEY (org_id, platform, platform_user_id)
+)
+-- 同一个工号可以在多个平台各有一个账号；停用以工号为单位（见 §5.3）
+
+groups (org_id, group_name, description, created_at,  PRIMARY KEY (org_id, group_name))
+group_members (org_id, group_name, subject_id,           PRIMARY KEY (org_id, group_name, subject_id))
+group_permissions (org_id, group_name, permission,       PRIMARY KEY (org_id, group_name, permission))
+group_scopes (org_id, group_name, dimension, values text[] NOT NULL,
+              PRIMARY KEY (org_id, group_name, dimension))   -- values 里允许 '*'
+
+-- 能力的运行状态：只能把契约文件里已是 published 的能力停用或恢复
+capability_overrides (org_id, capability_id, version, state ('disabled'), reason, updated_by, updated_at)
+
+-- 策略版本号：每次改动加 1；Runtime 和 im-bot 据此判断缓存是否过期
+policy_revisions (org_id PRIMARY KEY, revision bigint NOT NULL, updated_at)
+
+-- 每次保存的完整快照，用于对比差异和回滚
+policy_snapshots (org_id, revision, snapshot jsonb, created_by, created_at, PRIMARY KEY (org_id, revision))
+
+-- Console 角色
+console_roles (org_id, subject_id, role ('admin'|'auditor'|'operator'), granted_at, PRIMARY KEY (org_id, subject_id, role))
+
+-- Console 的会话（服务端存储，cookie 里只放随机 ID 的哈希对应值）
+console_sessions (session_hash PRIMARY KEY, org_id, subject_id, csrf_token_hash, created_at, last_seen_at, expires_at)
+
+-- Console 自身的操作审计：只能追加，沿用 audit_events 的防改写触发器
+admin_events (event_id, occurred_at, org_id, admin_subject_id, action, target, before jsonb, after jsonb, trace_id)
+```
+
+### 5.1 为什么 Console 操作审计不复用 `audit_events`
+
+`audit_events` 记录的是"员工调用能力"，`capability_id` 是必填字段，`decision/result_status` 的取值也都是为能力调用设计的。管理操作要的是改动前后的值（before/after），硬塞进去只会把两类查询都弄脏。所以单独建一张表，防改写的规则保持一致：触发器禁止 UPDATE，删除只能由清理函数按保留期执行，默认保留 **3 年**（权限变更记录比调用记录更需要长期保存）。
+
+### 5.2 改动怎么生效
+
+- 每次保存都在**同一个事务**里完成三件事：改表、`policy_revisions.revision + 1`、写快照和 `admin_events`。
+- Runtime 和 im-bot 每 **10 秒**轮询一次版本号（只查一行），版本变了才重新加载整份策略。另外用 `LISTEN/NOTIFY` 做即时通知。不只依赖 NOTIFY，是因为连接一断通知就会丢，必须有轮询兜底。
+- 加载失败（例如库暂时连不上）时**沿用上一份已加载的策略，并打告警**。**冷启动时如果一份策略都没加载到，就拒绝所有调用（fail-closed）**，不会退回到"全放行"。
+
+### 5.3 撤销权限要多久才生效（最需要算清楚的一点）
+
+现在的链路里，员工所属的组是**写在机器人签发的断言里**的。所以把一个人移出某个组，要等两层都过期才会生效：
+
+```
+im-bot 的身份目录缓存（现在是 10 分钟） + 断言有效期（现在最长 300 秒） ≈ 15 分钟
+```
+
+对"员工离职、权限马上收回"的场景，这太慢了。设计如下：
+
+1. **Runtime 自己检查停用名单**：每次调用都核对 `employees.status`，按工号查，结果随 10 秒轮询的策略一起缓存。被停用的员工即使手里有未过期的断言，最多 10 秒后也会被拒绝，拒绝原因记为 `SUBJECT_DISABLED`。
+2. **im-bot 改用数据库目录后，缓存时间从 10 分钟降到 60 秒**（静态表时代缓存 10 分钟是为了少读文件，换成读库后没有这个必要）。
+3. **组权限本身（组能做什么）由 Runtime 从库里读**，不受断言影响，10 秒内生效。只有"某人属于哪些组"还写在断言里，会有最长 300 秒的延迟。界面上要把这个延迟写清楚，不能让管理员以为点了保存就立刻生效。
+4. 后续可以再进一步：断言里不再带组，由 Runtime 按工号自己从库里查。这样延迟统一成 10 秒，代价是 Runtime 和 im-bot 必须用同一个库。**放到 C2 再定。**
+
+### 5.4 契约文件状态与 Console 停用开关的关系
+
+能力最终能不能用，取两者中更严格的那个：
+
+| 契约文件 `status` | Console 开关 | 结果 |
+|---|---|---|
+| `draft` / `validating` / `deprecated` / `disabled` | 任意 | 不可用（Console 改不了） |
+| `published` | 未停用 | 可用 |
+| `published` | 已停用 | 不可用，拒绝原因 `CAPABILITY_DISABLED` |
+
+也就是说，**Console 只能让能力"更少"，不能让它"更多"。**上线新能力仍然要走"改契约 → 代码评审 → 回归测试 → 部署"。这是故意的：上线是工程行为，紧急停用是运维行为，后者要快，前者要稳。
+
+## 6. 登录
+
+**正式方式：企业微信扫码登录**（企业微信的网页登录 / OAuth2）。
+
+1. 浏览器跳转到企业微信的登录页，带上 `state`（随机值，同时存进一个短期 cookie，防 CSRF）。
+2. 员工扫码后，企业微信带着 `code` 回调到 Console。
+3. Console 用 `code` 向企业微信换取 userid，查 `employees` 表得到工号，再查 `console_roles` 得到角色。**没有角色的人看到"无权限"，不会自动创建任何账号。**
+4. 创建服务端会话。
+
+**前提条件（需要你在企业微信后台配置，`[未验证]`）：**
+- 自建应用要设置"网页授权及 JS-SDK"的**可信域名**，并且该域名要能通过 HTTPS 访问。这和机器人回调一样，需要对外域名。
+- 具体接口地址和参数以企业微信官方文档为准，写代码前要先核对一遍。现在写出来的只是流程。
+
+**过渡方式：一次性登录链接**（在没有可信域名的阶段使用，例如本机联调）。
+
+- 在服务器上执行 `pnpm console:login-link <工号>`，打印一个 **5 分钟内有效、只能用一次**的链接。链接里是 256 位随机数，库里只存它的哈希值。
+- 能在服务器上执行命令的人本来就拥有全部权限，所以这个方式没有引入新的权限。
+- 设置 `PORTICO_ENV=production` 时默认关闭，需要显式开启。
+
+不做用户名加密码登录：做了就要管密码存储、重置、暴力破解防护，等于又造一套账号体系，而企业微信已经把这些问题解决了。
+
+## 7. 安全要求（写代码时逐条对照）
+
+| 风险 | 措施 |
+|---|---|
+| 会话被盗 | cookie 设置 `HttpOnly`、`Secure`、`SameSite=Strict`、`__Host-` 前缀；cookie 里只放随机 ID，库里存它的哈希；空闲 30 分钟或总时长 8 小时后失效；登出时删除服务端记录 |
+| CSRF | 除了 SameSite，所有改动请求还要带会话绑定的 CSRF 令牌；改动只接受 POST |
+| XSS | 所有输出统一用自动转义的模板函数生成，禁止手工拼接 HTML；CSP 设为 `default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'`，不允许内联脚本 |
+| 导出 CSV 时的公式注入 | 以 `= + - @ \t \r` 开头的单元格前面加 `'`；按 RFC 4180 转义 |
+| 越权查看 | 每个请求都在服务端检查角色，不靠"界面上没有这个按钮"；审计员导出审计这个动作本身也写进 `admin_events` |
+| 管理员给自己提权 | Console 角色只能在服务器上用命令行授予（§3） |
+| 改错权限导致大面积越权或停摆 | 保存前显示差异预览和**受影响的员工人数**；可以一键回滚到任意快照（回滚本身算一次新的改动，版本号继续加 1） |
+| 授权模拟变成查数据的后门 | 模拟只运行策略判断（权限加数据范围计算），**不调用适配器、不访问旧系统**；结果只显示放行或拒绝、原因、生效的范围 |
+| 暴露到公网 | 默认只监听 `127.0.0.1`；部署手册要求 Console 只通过内网反向代理访问，不和机器人回调共用公网入口 |
+| 登录接口被刷 | 按 IP 限速；登录回调里的 `state` 必须匹配且只能用一次 |
+
+## 8. 页面
+
+| 页面 | 角色 | 内容 |
+|---|---|---|
+| 审计 | auditor | 筛选条件：时间范围、工号、能力、放行/拒绝、结果、`reason_code`、trace_id；同一个 trace 的 attempt 和 outcome 合并成一行；用游标翻页，不用 offset；导出 CSV（单次最多 1 万行）；页面上标出这批记录的保留期限 |
+| 员工 | admin | 列表和搜索；新增、停用、恢复；批量导入（CSV，先预览再确认）；每个员工显示所在的组和生效权限 |
+| 组与权限矩阵 | admin | 行是组，列是能力的 `permission`，单元格是勾选框；每个组单独一个数据范围编辑区（维度和值，从各能力契约声明的 `data_scope.dimensions` 里选，不能自由填写）；保存前显示差异 |
+| 授权模拟 | admin | 选员工和能力，可以填入参，显示放行或拒绝以及原因；也可以选一个能力，列出"哪些员工能用、范围分别是什么" |
+| 能力 | admin（停用/恢复），auditor（只读） | 列出已注册的契约：ID、版本、风险等级、`side_effect`、数据密级、负责人、文件中的状态、Console 开关；停用时必须填写原因 |
+| 待核对 | operator | 列出结果不确定的写操作，按 CLI `resolve` 的两种结论处理；必须填写依据（例如"已在 ERP 中查到单号 ×××"） |
+| 操作记录 | auditor | `admin_events`，能看到每次改动的前后差异 |
+| 版本与回滚 | admin | 策略快照列表、任意两版之间的差异、回滚 |
+
+**勾选矩阵上的一条硬规则**：契约要求数据范围的能力（`requires_data_scope: true`），如果某个组有权限、但没配齐它要求的维度，矩阵里要标红，并说明"这个组的员工看不到这个能力"。这对应 runtime 现在的 fail-closed 行为（`portico-readonly` 那条注释说的就是这个坑）。界面上必须让管理员看得见这一点，否则会被当成 bug 报上来。
+
+## 9. 从现有配置迁移过来
+
+1. 执行 `pnpm db:migrate`，迁移到 0005。
+2. 执行 `pnpm console:import`，从 `PORTICO_BOT_DIRECTORY` 和 `buildGroupPolicies()`（或者一个 JSON 文件）导入员工、组、权限和数据范围，生成版本 1 的快照。**先打印将要导入的内容，确认后才写库**；库里已有数据时拒绝导入。
+3. Runtime 和 im-bot 都设置 `PORTICO_POLICY_SOURCE=db`，然后重启。
+4. 执行 `pnpm console:grant <你的工号> admin`，再分别授予 `auditor` 和 `operator`。
+5. 确认无误后，把 `.env` 里的 `PORTICO_BOT_DIRECTORY` 删掉。`db` 模式下如果仍然配置了它，启动时直接报错，免得出现两份数据、不知道以哪份为准。
+
+## 10. 测试要求
+
+- **策略来源等价**：同一份策略，从代码加载和从库加载，对 P01/P04/P06 的全部用例给出相同的结论。
+- **生效时间**：停用员工后，在注入的时钟下第 10 秒必须被拒绝；改组权限同样第 10 秒生效。另加反向探针：没到时间就不能已经生效。
+- **fail-closed**：冷启动加载不到策略时拒绝所有调用；运行中加载失败时沿用旧策略，不会退回到"全放行"。
+- **Console 只能收紧**：契约文件是 draft 的能力，无论 Console 怎么设置都不可用。
+- **安全**：没有 CSRF 令牌的 POST 返回 403；跨站 cookie 不会被带上；所有用户可控的字段都用 `<script>` 和 `"><img onerror>` 试一遍，确认被转义；CSV 公式注入；只有 auditor 角色的人调用 admin 接口返回 403；登录链接用第二次失效。
+- **审计完整**：每一个会产生改动的接口都必须有对应的 `admin_events`。沿用 `audit-throws` 的做法，写一条守卫测试，扫描路由表来保证这一点。
+- **授权模拟不访问旧系统**：在适配器上打桩，断言模拟过程中调用次数为 0。
+
+## 11. 实施顺序
+
+| 阶段 | 内容 | 前提 | 大致工作量 |
+|---|---|---|---|
+| C1 | 审计查看页加一次性登录链接（只读，不引入新表以外的写入） | 无 | 2–3 天 |
+| C2 | 迁移 0005；`PORTICO_POLICY_SOURCE=db`；im-bot 和 Runtime 从库读取；停用名单；`console:import` / `console:grant` | C1 | 3–4 天 |
+| C3 | 员工页、权限矩阵、版本与回滚、授权模拟、能力停用 | C2 | 4–5 天 |
+| C4 | 企业微信扫码登录 | 有对外域名，后台配置了可信域名 | 1–2 天 |
+| 之后 | 契约审核页（跟 Connect 一起做） | Connect 出了草案格式 | 另行设计 |
+
+建议在 **M1 真实链路跑通之后**开始做 C1。C1 是只读的，如果试点汇报需要审计证据，可以提前做。
+
+## 12. 待定事项
+
+1. **断言里还带不带组**（§5.3 第 4 点）：倾向于去掉，由 Runtime 自己查，C2 时再定。
+2. **钉钉登录**：现在只设计了企业微信，钉钉接入时再加。数据模型已经预留了 `platform` 字段。
+3. **多人审批**（例如改权限需要第二个人批准）：试点阶段只有一个管理员，不做；表结构不会妨碍以后加。
+4. **审计查询性能**：现有索引可以支撑按组织加时间、按员工加时间、按 trace 查询。按能力筛选是否需要新索引，等有真实数据量再评估。
+5. **Console 页面的语言**：只做中文，不做国际化。开源对外时再考虑。

@@ -104,6 +104,8 @@
 | [`docs/Portico-M0内部验证材料-2026-11-26.md`](docs/Portico-M0内部验证材料-2026-11-26.md) | M0 材料：系统清单、第一个模块与办公任务的选择、权限规则采集（含源码位置）、legacy2mcp 基线检查表 |
 | [`docs/Portico-TypeScript迁移计划-2026-11-26.md`](docs/Portico-TypeScript迁移计划-2026-11-26.md) | Python PoC → TypeScript 的等价移植计划：目标结构、选型、模块对应、行为偏差清单、97 项测试移植清单与验收标准 |
 | [`docs/Portico-持久化设计-2026-11-30.md`](docs/Portico-持久化设计-2026-11-30.md) | 审计与幂等写入数据库（PostgreSQL 18，包 `@portico/store-postgres`）：表结构、按调用人隔离的幂等流程、超时后结果不确定的处理、数据库角色、迁移与测试。**已实施**：`pnpm db:migrate` 执行迁移，未配置数据库时回落到内存实现；§13 为实施记录与后续事项 |
+| [`docs/Portico-认证设计-2026-12-01.md`](docs/Portico-认证设计-2026-12-01.md) | 员工身份怎么进入 Portico：三种认证模式（obot / dev-token / assertion）、企业微信与钉钉机器人、调用人断言、DeepSeek 工具调用；§11 是实施记录（`@portico/im-bot`） |
+| [`docs/Portico-Console设计-2026-12-02.md`](docs/Portico-Console设计-2026-12-02.md) | 管理界面设计（**提议，未实施**）：审计查看、员工与组、权限矩阵、授权模拟、能力紧急停用；数据库作为唯一来源，权限撤销的生效时间，企业微信扫码登录，安全要求与实施顺序 |
 | [`docs/Portico-竞品分析-2026-11-26.xlsx`](docs/Portico-竞品分析-2026-11-26.xlsx) | 国内外 41 个产品的对比（含源码生成类工具）与差异化分析；其中的"建议调整"是当日快照，以 V1.2 为准 |
 | [`docs/Portico-工程文档合订本-V1.1.md`](docs/Portico-工程文档合订本-V1.1.md) | V1.1 基线主文档；定位、里程碑与 ADR-002 的底座结论已由 V1.2 取代 |
 | [`docs/Portico-软件工程项目文档-V1.1.docx`](docs/Portico-软件工程项目文档-V1.1.docx) | V1.1 基线的 Word 版 |
