@@ -7,11 +7,13 @@
  * 身份链：内层 XML 的 FromUserName → 身份目录 → 工号与组 → 断言。查不到的员工只会收到"未开通"。
  * 确认执行时**重新查目录**：员工在卡片发出后被停用或换了工号，确认就作废。
  */
-import type { Agent, Caller, PendingWrite } from "./agent.ts";
+import { canonicalDigest } from "@portico/runtime";
+
+import type { Agent, Caller, PendingWrite, WithheldResult } from "./agent.ts";
 import { ConfirmationStore, ConfirmationStoreFullError, idempotencyKeyForCard } from "./confirmations.ts";
 import type { IdentityDirectory } from "./directory.ts";
 import type { ToolOutcome } from "./portico-client.ts";
-import { CARD_KEY_CANCEL, CARD_KEY_CONFIRM, newCardTaskId } from "./wecom/api.ts";
+import { CARD_KEY_CANCEL, CARD_KEY_CONFIRM, MAX_WECOM_TEXT_BYTES, newCardTaskId } from "./wecom/api.ts";
 import type { ConfirmCard } from "./wecom/api.ts";
 import type { InboundEvent } from "./wecom/callback.ts";
 
@@ -40,6 +42,11 @@ export const TEXT_NOT_OWNER = "只有发起人本人可以确认这个操作。"
 export const TEXT_IDENTITY_CHANGED = "你的账号信息已变更，这个确认作废，请重新发起。";
 export const TEXT_INTERNAL = "处理失败了，请稍后再试。";
 export const TEXT_TOO_MANY_PENDING = "待确认的操作太多，请稍后再试。";
+export const TEXT_CONFIRM_TOO_LONG =
+  "这次要修改的内容太长，没法在一条消息里完整显示给你核对，所以没有发起确认。请把内容拆小一点再试。";
+export const WITHHELD_PREFIX = "【受限数据，未经过 AI】";
+/** 一条受限结果最多拆成几条消息发给员工。 */
+export const MAX_WITHHELD_MESSAGES = 5;
 
 const DEDUPE_TTL_MS = 10 * 60_000;
 const DEDUPE_MAX = 10_000;
@@ -54,18 +61,72 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function cardFor(taskId: string, write: PendingWrite): ConfirmCard {
+/**
+ * 校验码：操作名 + 完整参数的摘要前 8 位。同时出现在完整摘要消息和卡片上，
+ * 员工据此确认"这张卡片就是上面那条消息说的操作"。参数里有超出安全范围的整数时返回 null。
+ */
+export function confirmationCode(write: PendingWrite): string | null {
+  try {
+    return canonicalDigest({ tool: write.toolName, args: write.args }).slice(0, 8).toUpperCase();
+  } catch {
+    return null;
+  }
+}
+
+/** 发给员工核对的完整内容：不截断（第 10 轮复核 R10-01）。 */
+export function confirmationText(write: PendingWrite, code: string): string {
+  return `${write.summary}\n校验码：${code}\n请核对以上内容，再点下面卡片上的"确认执行"。点确认之前不会执行。`;
+}
+
+/**
+ * 卡片只放按钮、操作名和校验码。参数全文在上一条文本消息里：
+ * 卡片的字段有字数上限，放参数就会被截断，员工确认的就不是将要执行的内容了。
+ */
+function cardFor(taskId: string, write: PendingWrite, code: string): ConfirmCard {
   return {
     taskId,
     title: "请确认：这一步会修改数据",
-    description: write.toolName,
-    fields: Object.keys(write.args)
-      .sort()
-      .map((key) => {
-        const value = write.args[key];
-        return { key, value: typeof value === "string" ? value : JSON.stringify(value) };
-      }),
+    description: "完整内容见上一条消息",
+    fields: [
+      { key: "操作", value: write.toolName },
+      { key: "校验码", value: code },
+    ],
   };
+}
+
+/** 按 UTF-8 字节切块，不切断字符。 */
+export function chunkUtf8(text: string, maxBytes: number): string[] {
+  const chunks: string[] = [];
+  let current = "";
+  let used = 0;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (used + size > maxBytes && current !== "") {
+      chunks.push(current);
+      current = "";
+      used = 0;
+    }
+    current += char;
+    used += size;
+  }
+  if (current !== "") {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+/** 受限结果给员工看的文本：只取 result 部分，排版成 JSON。 */
+function withheldText(item: WithheldResult): string {
+  let body = item.text;
+  try {
+    const payload = asRecord(JSON.parse(item.text));
+    if (payload !== null && Object.hasOwn(payload, "result")) {
+      body = JSON.stringify(payload["result"], null, 2);
+    }
+  } catch {
+    body = item.text;
+  }
+  return `${WITHHELD_PREFIX}${item.toolName} 的结果：\n${body}`;
 }
 
 /** 把写操作的结果翻成给员工看的一句话。 */
@@ -148,8 +209,18 @@ export class BotService {
     this.#busy.add(busyKey);
     try {
       const result = await this.#agent.runTurn(caller, content);
+      // 受限结果先发：它们没经过模型，模型的回答里只会说"已单独发送"
+      await this.#deliverWithheld(fromUser, result.withheld ?? []);
       if (result.kind !== "confirm") {
         await this.#reply(fromUser, result.text);
+        return;
+      }
+      const code = confirmationCode(result.pending);
+      const summary = code === null ? null : confirmationText(result.pending, code);
+      if (code === null || summary === null || Buffer.byteLength(summary, "utf8") > MAX_WECOM_TEXT_BYTES) {
+        // 放不进一条消息就不发起确认：截断后让员工确认，等于让他确认看不全的东西
+        this.#emit({ event: "bot.confirm_too_long", tool: result.pending.toolName });
+        await this.#reply(fromUser, TEXT_CONFIRM_TOO_LONG);
         return;
       }
       const taskId = this.#newTaskId();
@@ -171,7 +242,9 @@ export class BotService {
         }
         throw error;
       }
-      await this.#messenger.sendConfirmCard(fromUser, cardFor(taskId, result.pending));
+      // 先发完整内容，再发卡片。完整内容发不出去就不发卡片（抛错 → 回复"处理失败"）
+      await this.#messenger.sendText(fromUser, summary);
+      await this.#messenger.sendConfirmCard(fromUser, cardFor(taskId, result.pending, code));
       this.#emit({ event: "bot.confirm_sent", tool: result.pending.toolName });
     } finally {
       this.#busy.delete(busyKey);
@@ -213,6 +286,18 @@ export class BotService {
       idempotencyKeyForCard(confirmation.taskId),
     );
     await this.#reply(fromUser, describeOutcome(confirmation.write.toolName, outcome));
+  }
+
+  async #deliverWithheld(toUser: string, withheld: readonly WithheldResult[]): Promise<void> {
+    for (const item of withheld) {
+      const chunks = chunkUtf8(withheldText(item), MAX_WECOM_TEXT_BYTES - 160);
+      const shown = chunks.slice(0, MAX_WITHHELD_MESSAGES);
+      for (const [index, chunk] of shown.entries()) {
+        const last = index === shown.length - 1 && chunks.length > shown.length;
+        await this.#reply(toUser, last ? `${chunk}\n（结果过长，只显示了前面部分，请到原系统查看完整结果）` : chunk);
+      }
+      this.#emit({ event: "bot.withheld_delivered", tool: item.toolName, messages: shown.length });
+    }
   }
 
   async #resolve(fromUser: string): Promise<Caller | null> {

@@ -62,8 +62,9 @@ function bridge(): IdentityBridge {
 
 /** 这些测试只看身份，不执行能力：网关被调用就是 bug。 */
 class UnusedGateway implements GatewayPort {
-  discover(): ReturnType<ReturnType<typeof makeRegistry>["discover"]> {
-    return [];
+  // 不带停用名单的网关：发现结果与注册中心一致（listCapabilities 走网关，见 R10-03）
+  discover(actor: Parameters<GatewayPort["discover"]>[0]): ReturnType<GatewayPort["discover"]> {
+    return makeRegistry().discover(actor);
   }
 
   invoke(): Promise<InvocationResult> {

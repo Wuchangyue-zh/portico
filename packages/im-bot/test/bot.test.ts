@@ -9,6 +9,11 @@ import {
   TEXT_BUSY,
   TEXT_CANCELLED,
   TEXT_CONFIRM_GONE,
+  TEXT_CONFIRM_TOO_LONG,
+  WITHHELD_PREFIX,
+  chunkUtf8,
+  confirmationCode,
+  confirmationText,
   TEXT_IDENTITY_CHANGED,
   TEXT_INTERNAL,
   TEXT_NOT_ENROLLED,
@@ -159,14 +164,46 @@ describe("BotService：写操作确认", () => {
     return { ...context, taskId };
   }
 
-  it("模型选了写工具：发确认卡片，卡片列出参数", async () => {
+  it("模型选了写工具：先发完整内容（带校验码），再发只含操作名与校验码的卡片", async () => {
     const { messenger, taskId } = await pending();
     expect(taskId).toBe("pc_task1");
+    const code = confirmationCode(WRITE);
+    expect(code).toMatch(/^[0-9A-F]{8}$/);
+    expect(messenger.texts.at(-1)).toEqual({ to: "zhangsan", text: confirmationText(WRITE, code ?? "") });
     expect(messenger.cards[0]?.card.fields).toEqual([
-      { key: "customer_id", value: "C-1001" },
-      { key: "expected_version", value: "3" },
-      { key: "note", value: "下周回访" },
+      { key: "操作", value: "crm_customer_update_note" },
+      { key: "校验码", value: code },
     ]);
+  });
+
+  it("R10-01：内容放不进一条消息时不发起确认，也不截断", async () => {
+    const context = setup();
+    const long: PendingWrite = {
+      ...WRITE,
+      args: { ...WRITE.args, note: "很长的备注".repeat(200) },
+      summary: `这一步会修改数据：${"很长的备注".repeat(200)}`,
+    };
+    context.agent.next = { kind: "confirm", pending: long, text: "确认", toolCalls: 1 };
+    await context.bot.dispatch(text("zhangsan", "记一条很长的"));
+    expect(context.messenger.cards).toHaveLength(0);
+    expect(context.messenger.texts).toEqual([{ to: "zhangsan", text: TEXT_CONFIRM_TOO_LONG }]);
+    // 没有留下可点的待确认项
+    await context.bot.dispatch(click("zhangsan", "pc_task1", CARD_KEY_CONFIRM));
+    expect(context.agent.executions).toHaveLength(0);
+  });
+
+  it("R10-01 反向探针：恰好放得下（2048 字节以内）就正常发起，完整内容原样发出", async () => {
+    const context = setup();
+    const head = confirmationText({ ...WRITE, summary: "" }, "00000000");
+    const room = 2048 - Buffer.byteLength(head, "utf8");
+    const summary = "a".repeat(room);
+    const fit: PendingWrite = { ...WRITE, summary };
+    context.agent.next = { kind: "confirm", pending: fit, text: "确认", toolCalls: 1 };
+    await context.bot.dispatch(text("zhangsan", "记一条"));
+    expect(context.messenger.cards).toHaveLength(1);
+    const sent = context.messenger.texts.at(-1)?.text ?? "";
+    expect(Buffer.byteLength(sent, "utf8")).toBe(2048);
+    expect(sent).toContain(summary);
   });
 
   it("发起人点确认：执行一次，幂等键由卡片派生；再点一次失效", async () => {
@@ -290,5 +327,45 @@ describe("describeOutcome", () => {
         text: '{"status":"failed","error":{"code":"VERSION_CONFLICT","message":"客户记录已被修改"}}',
       }),
     ).toBe("执行失败（VERSION_CONFLICT）：客户记录已被修改");
+  });
+});
+
+describe("R10-02：受限结果不经过模型，直接发给员工", () => {
+  it("先发受限结果，再发模型的回答", async () => {
+    const { bot, agent, messenger } = setup();
+    agent.next = {
+      kind: "answer",
+      text: "结果已经单独发给你了。",
+      toolCalls: 1,
+      withheld: [{ toolName: "hr_salary_search", text: JSON.stringify({ status: "succeeded", result: { salary: 12345 } }) }],
+    };
+    await bot.dispatch(text("zhangsan", "查工资"));
+    expect(messenger.texts).toHaveLength(2);
+    expect(messenger.texts[0]?.text.startsWith(WITHHELD_PREFIX)).toBe(true);
+    expect(messenger.texts[0]?.text).toContain("12345");
+    expect(messenger.texts[1]?.text).toBe("结果已经单独发给你了。");
+  });
+
+  it("过长的受限结果最多拆成 5 条，最后一条注明被截断", async () => {
+    const { bot, agent, messenger } = setup();
+    agent.next = {
+      kind: "answer",
+      text: "好的",
+      toolCalls: 1,
+      withheld: [{ toolName: "t", text: JSON.stringify({ status: "succeeded", result: "汉".repeat(5000) }) }],
+    };
+    await bot.dispatch(text("zhangsan", "查"));
+    const withheld = messenger.texts.filter((item) => item.text !== "好的");
+    expect(withheld).toHaveLength(5);
+    for (const item of withheld) {
+      expect(Buffer.byteLength(item.text, "utf8")).toBeLessThanOrEqual(2048);
+    }
+    expect(withheld.at(-1)?.text).toContain("结果过长");
+  });
+
+  it("chunkUtf8：按字节切块，不切断汉字", () => {
+    const chunks = chunkUtf8("汉字".repeat(100), 10);
+    expect(chunks.every((chunk) => Buffer.byteLength(chunk, "utf8") <= 10)).toBe(true);
+    expect(chunks.join("")).toBe("汉字".repeat(100));
   });
 });

@@ -253,7 +253,7 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
   因此每个迁移都必须兼容上一个版本的代码，只做加列、加表、加约束这类向后兼容的变更。需要删列或改语义时，拆成两次发布完成。
 - **回滚代码**：数据库已经升到新版本后，旧代码会拒绝启动。所以回滚代码前，要么同时回退数据库（需要人工处理），要么只做前滚修复。
 - **uncertain 记录**：写操作超时后结果未知，这类记录不会被自动清理，需要人工核对（核对工具排在 M1）。
-- **生产环境的数据库角色**：见 `packages/store-postgres/sql/roles.sql`。已在 CI 的一次性 Postgres 容器里实测（`PORTICO_ROLE_TESTS=1`，9 项）：`portico_app` 能写审计，不能 UPDATE/DELETE/DDL，也不能调用 purge，并且不是任何表的属主；`portico_maint` 能调用 purge，不能 DDL。生产环境下，运行时账号如果是表属主，进程会拒绝启动。
+- **生产环境的数据库角色**：见 `packages/store-postgres/sql/roles.sql`，四个角色：`portico_owner`（迁移）、`portico_app`（Runtime 与 im-bot）、`portico_maint`（清理、人工核对、Console 角色的授予与撤销）、`portico_console`（Console 与策略命令）。**先 `pnpm db:migrate` 再执行 roles.sql**，执行时要传 `-v app_password=... -v maint_password=... -v console_password=...`。之后新增的迁移会在角色已存在时自行授权。属主检查覆盖本 schema 下的所有表、schema 本身和所有函数。已在 CI 的一次性 Postgres 容器里实测（`PORTICO_ROLE_TESTS=1`，9 项）：`portico_app` 能写审计，不能 UPDATE/DELETE/DDL，也不能调用 purge，并且不是任何表的属主；`portico_maint` 能调用 purge，不能 DDL。生产环境下，运行时账号如果是表属主，进程会拒绝启动。
 - **运维命令**：
   - `pnpm db:purge`：按 `PORTICO_AUDIT_RETENTION_DAYS`（默认 180 天）清理，由 cron 或 systemd timer 调度。
   - `pnpm db:uncertain list|check|resolve`：人工核对结果未知的写操作。`check` 在有超期记录时返回退出码 2，可以接监控。
@@ -266,20 +266,22 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 
 1. **生成签名密钥**：`pnpm bot:keygen`。私钥写入 `.env` 的 `PORTICO_BOT_SIGNING_KEY`，公钥写入 `PORTICO_ASSERTION_PUBLIC_KEYS`，两者都**不打印到屏幕**。如果 `.env` 里已经有这两项，命令会拒绝覆盖；确实要换新密钥时加 `--force`。机器人和 Portico 分开部署时，私钥只放在机器人那台机器上，Portico 那边只配公钥。
 2. **Portico 端**：`PORTICO_AUTH_MODE=assertion`，再配 `PORTICO_ASSERTION_ISSUER` / `PORTICO_ASSERTION_AUDIENCE`，与机器人用同一组值。然后 `pnpm mcp:serve`（会读取 `.env`）。
-3. **机器人端**：配好 `PORTICO_WECOM_*`（5 项）、`PORTICO_BOT_DIRECTORY`、`PORTICO_BOT_PORTICO_URL`、`PORTICO_LLM_*`，然后 `pnpm bot:serve`。默认监听 `127.0.0.1:8100`，回调路径 `/wecom/callback`，健康检查 `/healthz`。缺任何一项都会以退出码 1 结束，报错里只给变量名。
+3. **机器人端**：配好 `PORTICO_WECOM_*`（5 项）、`PORTICO_BOT_PORTICO_URL`、`PORTICO_LLM_*`，再配身份目录：code 模式配 `PORTICO_BOT_DIRECTORY`（静态表）；db 模式（§4.4）配 `PORTICO_DATABASE_URL`，并且**不能**再配 `PORTICO_BOT_DIRECTORY`。然后 `pnpm bot:serve`。默认监听 `127.0.0.1:8100`，回调路径 `/wecom/callback`，健康检查 `/healthz`。缺任何一项都会以退出码 1 结束，报错里只给变量名。
 4. **企业微信后台**：
    - 自建应用的**可见范围**要包含参与试点的员工。不在范围内的员工发不了消息，机器人也推不过去（接口会报 invaliduser）。
    - "接收消息"里的 URL 填公网 HTTPS 地址，通过反向代理或隧道转发到上一步的回调路径；Token 和 EncodingAESKey 要与 `.env` 一致。点保存时企业微信会立即发 GET 验证，机器人必须已经在运行。
    - 如果主动发消息报 60020，就把服务器的出口 IP 加进应用的"企业可信 IP"。出口 IP 必须固定，开发机的出口 IP 会变化，不适合正式部署。
 5. **已知限制（试点阶段）**：
    - 待确认的写操作只保存在内存里，重启后全部作废，员工需要重新发起。
-   - 身份目录是静态表，员工离职、调岗都要手动改表。
+   - code 模式下身份目录是静态表，员工离职、调岗都要手动改表；db 模式下改由 Console 管理，10 秒内生效。
    - 只能单实例运行：防重放、消息去重、待确认操作都是进程内状态。
+   - **确认写操作时，员工先收到一条完整内容的文本消息，再收到只带操作名和校验码的卡片**。完整内容超过一条消息的上限（2048 字节）时，机器人不会发起确认，会请员工把内容拆小——卡片字段有字数上限，放参数就会被截断。
+   - **restricted 级别的结果不进大模型**：机器人把原始结果直接发给员工（标"受限数据，未经过 AI"），模型只知道"已单独发送"。public / internal / confidential 级别的结果**会**发给大模型服务；用外部 SaaS（如 DeepSeek）前，需要业务和合规方书面确认这几个级别可以外发。
 
-## 4.3 Console（`pnpm console:serve`，第一阶段：审计查看）
+## 4.3 Console（`pnpm console:serve`）
 
-1. 运行 `pnpm db:migrate`，把库升级到 5。库升级后，旧版本的 Runtime 和 im-bot 重启时会拒绝启动，所以要和升级代码放在同一个维护窗口里做。
-2. 授予角色：`pnpm console:grant <工号> auditor`。Console 页面上没有授权入口，角色只能在服务器上用这个命令授予。
+1. 运行 `pnpm db:migrate`，把库升级到最新版本（当前是 6）。库升级后，**连着数据库**的旧版本进程（Runtime；db 模式的 im-bot；Console）重启时会因为库版本比代码新而拒绝启动，所以要和升级代码放在同一个维护窗口里做。code 模式的 im-bot 不连库，不受影响。
+2. 授予角色：`pnpm console:grant <工号> auditor`。Console 页面上没有授权入口，角色只能在服务器上用这个命令授予。生产环境用 `portico_maint` 账号的连接串执行这条命令（`portico_console` 账号没有写 Console 角色的权限）。
 3. 启动：`pnpm console:serve`。默认监听 `127.0.0.1:8200`，浏览器访问地址默认是 `http://localhost:8200`。
 4. 登录：运行 `pnpm console:login-link <工号>`，会打印一个 5 分钟内有效、只能用一次的链接。打开链接后要再点一下"登录"按钮。
 5. 需要从别的机器访问时：
@@ -320,3 +322,11 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 1. 装上 Docker（或用 WSL2 里的 Docker），把 Obot 真正跑起来
 2. 按本手册注册适配器，补测 3.3 的四项
 3. 把 `examples/mock-legacy/src/erp.ts` 换成真实 ERP 的 REST 调用——契约与鉴权链不用改
+
+## 4.5 单实例与策略来源（第 10 轮复核补充）
+
+- **只能单实例运行**：机器人的防重放、消息去重、待确认操作，Console 的修改草稿和登录限速，都是进程内状态。多实例部署会让这些检查失效或互相看不见。
+- **容器镜像**（`docs/deploy/Dockerfile`）目前只启动 Runtime（`pnpm mcp:serve`）。机器人和 Console 还没有镜像，需要用 `pnpm bot:serve`、`pnpm console:serve` 单独运行。
+- **Runtime 和机器人的策略来源必须一致**：一边是 db、一边是 code 时，Console 里的员工改动只对 db 那边生效，另一边不会报错，但行为和 Console 显示的不一样。切换时两边一起改、一起重启。
+- **obot 模式 + db 模式**：obot 模式下调用人的工号取自 Obot 的用户 ID（`x-obot-user-id`），所以 `subjects` 里的工号要填 Obot 用户 ID，否则所有调用都会因"未登记"被拒绝。
+- **Console 的 admin 可以修改员工绑定的企业微信账号**。改成另一个人的 userid，那个人就能以这名员工的身份使用机器人。生产环境要把 admin 角色限制在极少数人，并定期检查操作记录里的 `policy.employee_update`。

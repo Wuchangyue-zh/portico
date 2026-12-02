@@ -26,8 +26,10 @@ const APP = "portico_app_test";
 const MAINT = "portico_maint_test";
 // owner 必须与 app 分开：脚本里两个角色承担不同职责，映射到同一个会撞名
 const OWNER = "portico_owner_test";
+const CONSOLE = "portico_console_test";
 const APP_PASSWORD = "app-test-password-123456";
 const MAINT_PASSWORD = "maint-test-password-123456";
+const CONSOLE_PASSWORD = "console-test-password-123456";
 
 /** 用给定角色连库，返回一个查询函数。 */
 function clientFor(role: string, password: string): pg.Client {
@@ -56,7 +58,7 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
     //    密码通过替换 :'app_password' / :'maint_password' 注入。
 
     // 先清掉上次失败运行留下的同名角色，让本用例可重复执行
-    for (const role of [APP, MAINT, OWNER]) {
+    for (const role of [APP, MAINT, OWNER, CONSOLE]) {
       await admin.query(`DROP ROLE IF EXISTS ${role}`);
     }
 
@@ -72,10 +74,12 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
       //   :"schema" 带双引号，替换成标识符。
       .replace(/:'app_password'/g, `'${APP_PASSWORD}'`)
       .replace(/:'maint_password'/g, `'${MAINT_PASSWORD}'`)
+      .replace(/:'console_password'/g, `'${CONSOLE_PASSWORD}'`)
       .replace(/:\s*"schema"/g, SCHEMA)
       .replaceAll("portico_app", APP)
       .replaceAll("portico_maint", MAINT)
-      .replaceAll("portico_owner", OWNER);
+      .replaceAll("portico_owner", OWNER)
+      .replaceAll("portico_console", CONSOLE);
     for (const statement of executable.split(";")) {
       // 逐行剔除注释：不能只看"整块是不是以 -- 开头"——那会把
       // "注释 + 紧跟其后的 GRANT"整块跳过，权限就不会被授予。
@@ -93,7 +97,7 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
   afterAll(async () => {
     // 先撤权限再删角色，否则 DROP ROLE 会因为有依赖而失败
     await admin.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-    for (const role of [APP, MAINT, OWNER]) {
+    for (const role of [APP, MAINT, OWNER, CONSOLE]) {
       await admin.query(`DROP ROLE IF EXISTS ${role}`);
     }
     await admin.end();
@@ -294,6 +298,111 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
     expect(audits.rows.every((row) => row.actor_id === "ci-runner")).toBe(true);
   }, 60_000);
 
+  // ---- 第 10 轮复核 R10-04：0005 / 0006 的授权 ----
+
+  /** 以某个角色连库，设好 search_path，跑完关闭。 */
+  async function asRole<T>(role: string, secret: string, run: (client: pg.Client) => Promise<T>): Promise<T> {
+    const client = clientFor(role, secret);
+    await client.connect();
+    try {
+      await client.query(`SET search_path TO ${SCHEMA}, pg_catalog`);
+      return await run(client);
+    } finally {
+      await client.end();
+    }
+  }
+
+  const ADMIN_EVENT = `INSERT INTO admin_events (event_id, occurred_at, org_id, admin_subject_id, action, trace_id)
+     VALUES ($1, now(), 'org-r10', 'cli', 'console.role_grant', 'trc_r10')`;
+
+  it("R10-04：app 能读迁移版本与策略表，不能写策略表、不能写迁移记录", async () => {
+    await asRole(APP, APP_PASSWORD, async (client) => {
+      const version = await client.query<{ v: number }>("SELECT max(version)::int AS v FROM schema_migrations");
+      expect(version.rows[0]?.v ?? 0).toBeGreaterThanOrEqual(6);
+      await client.query("SELECT count(*) FROM subjects");
+      await client.query("SELECT count(*) FROM policy_revisions");
+      await client.query("SELECT count(*) FROM capability_overrides");
+      await expect(
+        client.query(
+          "INSERT INTO subjects (org_id, subject_id, display_name, status, created_at, updated_at) VALUES ('org-r10', 'U-app', 'x', 'active', now(), now())",
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        client.query("INSERT INTO schema_migrations (version, name, checksum) VALUES (999, 'x', 'x')"),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(client.query("SELECT count(*) FROM console_sessions")).rejects.toThrow(/permission denied/i);
+    });
+  }, 30_000);
+
+  it("R10-04：console 能写策略表（触发器把版本号加 1）、能读审计；不能写审计、不能授予 Console 角色、不能改操作记录", async () => {
+    await asRole(CONSOLE, CONSOLE_PASSWORD, async (client) => {
+      await client.query("SELECT max(version) FROM schema_migrations");
+      await client.query(
+        "INSERT INTO subjects (org_id, subject_id, display_name, status, created_at, updated_at) VALUES ('org-r10', 'U-r10', 'x', 'active', now(), now())",
+      );
+      const revision = await client.query<{ revision: string }>(
+        "SELECT revision::text AS revision FROM policy_revisions WHERE org_id = 'org-r10'",
+      );
+      expect(Number(revision.rows[0]?.revision ?? "0")).toBeGreaterThanOrEqual(1);
+      await client.query(
+        "INSERT INTO policy_snapshots (org_id, revision, snapshot, created_by, created_at) VALUES ('org-r10', 1, '{}'::jsonb, 'U-r10', now())",
+      );
+      await expect(client.query("UPDATE policy_snapshots SET created_by = 'x'")).rejects.toThrow(
+        /permission denied|只能追加/i,
+      );
+      await client.query("SELECT count(*) FROM audit_events");
+      await expect(
+        client.query(
+          `INSERT INTO audit_events (event_id, occurred_at, org_id, actor_id, capability_id,
+             operation, phase, decision, reason, reason_code, trace_id, result_status, latency_ms)
+           VALUES ('evt_console', now(), 'o', 'a', 'c', 'invoke', 'outcome', 'allow', 'OK', 'OK', 'trc_c', 'succeeded', 0)`,
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await expect(
+        client.query(
+          "INSERT INTO console_roles (org_id, subject_id, role, granted_at, granted_by) VALUES ('org-r10', 'U-r10', 'admin', now(), 'self')",
+        ),
+      ).rejects.toThrow(/permission denied/i);
+      await client.query(ADMIN_EVENT, ["adm_r10_console"]);
+      await expect(client.query("UPDATE admin_events SET target = 'x'")).rejects.toThrow(/permission denied|只能追加/i);
+      await expect(client.query("DELETE FROM admin_events")).rejects.toThrow(/permission denied|只能追加/i);
+      await expect(client.query("CREATE TABLE console_should_not (id int)")).rejects.toThrow(/permission denied/i);
+      // 会话与登录令牌可读写（登录、退出、生成登录链接）
+      await client.query("SELECT count(*) FROM console_sessions");
+      await client.query("DELETE FROM console_login_tokens WHERE expires_at < now()");
+    });
+  }, 30_000);
+
+  it("R10-04：maint 能授予与撤销 Console 角色（并删掉会话、写操作记录）", async () => {
+    await asRole(MAINT, MAINT_PASSWORD, async (client) => {
+      await client.query(
+        "INSERT INTO console_roles (org_id, subject_id, role, granted_at, granted_by) VALUES ('org-r10', 'U-r10m', 'auditor', now(), 'cli')",
+      );
+      const roles = await client.query("SELECT role FROM console_roles WHERE org_id = 'org-r10' AND subject_id = 'U-r10m'");
+      expect(roles.rowCount).toBe(1);
+      await client.query("DELETE FROM console_sessions WHERE org_id = 'org-r10' AND subject_id = 'U-r10m'");
+      await client.query("DELETE FROM console_roles WHERE org_id = 'org-r10' AND subject_id = 'U-r10m'");
+      await client.query(ADMIN_EVENT, ["adm_r10_maint"]);
+      await expect(
+        client.query(
+          "INSERT INTO subjects (org_id, subject_id, display_name, status, created_at, updated_at) VALUES ('org-r10', 'U-m', 'x', 'active', now(), now())",
+        ),
+      ).rejects.toThrow(/permission denied/i);
+    });
+  }, 30_000);
+
+  it("R10-04：console 账号连接时不是任何对象的属主（preflight 不会拒绝）", async () => {
+    const parsed = new URL(DSN);
+    parsed.username = CONSOLE;
+    parsed.password = CONSOLE_PASSWORD;
+    const pool = new StorePool({ connectionString: parsed.toString(), schema: SCHEMA, max: 1 });
+    try {
+      await expect(isObjectOwner(pool)).resolves.toBe(false);
+    } finally {
+      await pool.close();
+    }
+  }, 30_000);
+
   // ---- §17 M-5 ----
 
   it("M-5：app 对 schema、表、purge_expired、audit_events_immutable 的属主都不是 MEMBER", async () => {
@@ -314,11 +423,24 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
          ) AS schema_owner_member,
          EXISTS (
            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = $2 AND p.proname IN ('purge_expired', 'audit_events_immutable')
+            WHERE n.nspname = $2
               AND pg_has_role($1, p.proowner, 'MEMBER')
          ) AS function_owner_member`,
       [APP, SCHEMA],
     );
+
+    // console 角色同样不能是任何对象的属主
+    const forConsole = await admin.query<{ owned: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $2 AND pg_has_role($1, c.relowner, 'MEMBER')
+       ) OR EXISTS (
+         SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = $2 AND pg_has_role($1, p.proowner, 'MEMBER')
+       ) AS owned`,
+      [CONSOLE, SCHEMA],
+    );
+    expect(forConsole.rows[0]?.owned).toBe(false);
 
     expect(result.rows[0]).toEqual({
       table_owner_member: false,
@@ -357,6 +479,16 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
       await admin.query(`ALTER FUNCTION ${scratch}.audit_events_immutable() OWNER TO ${OWNER}`);
       await expect(isObjectOwner(pool)).resolves.toBe(true);
       await admin.query(`DROP FUNCTION ${scratch}.audit_events_immutable()`);
+      await expect(isObjectOwner(pool)).resolves.toBe(false);
+
+      // 分支 2b（R10-04）：任意函数的属主也算——以前只查两个固定函数名，这里换一个名字
+      await admin.query(
+        `CREATE FUNCTION ${scratch}.bump_policy_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$`,
+      );
+      await admin.query(`ALTER FUNCTION ${scratch}.bump_policy_revision() OWNER TO ${OWNER}`);
+      await expect(isObjectOwner(pool)).resolves.toBe(true);
+      await admin.query(`DROP FUNCTION ${scratch}.bump_policy_revision()`);
       await expect(isObjectOwner(pool)).resolves.toBe(false);
 
       // 分支 3：表的属主

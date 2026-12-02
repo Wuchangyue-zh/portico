@@ -19,6 +19,7 @@ import {
   MAX_BODY_BYTES,
   PorticoMcpApp,
   type AuditSink,
+  type GatewayPort,
   findDuplicateHeaders,
   parseJsonStrict,
   startMcpServer,
@@ -737,18 +738,17 @@ describe("list_capabilities 的 INTERNAL 也要记日志", () => {
     // 之前那段是静默的。这里锁住"两条路径都记"。
     const logs: LogSink = [];
     const demo = createDemoApp({ gatewaySecret: SECRET, orgId: "org-demo" });
-    const brokenRegistry = {
+    // R10-03 起 list_capabilities 走网关的 discover（带停用名单），所以把故障注入到网关上
+    const brokenGateway: GatewayPort = {
       discover: (): never => {
         throw new RangeError("注册中心内部炸了：不要进日志");
       },
-      latest: (capabilityId: string): unknown => demo.registry.latest(capabilityId),
-      canDiscover: (...args: Parameters<typeof demo.registry.canDiscover>): boolean =>
-        demo.registry.canDiscover(...args),
-    } as unknown as typeof demo.registry;
+      invoke: (...args: Parameters<GatewayPort["invoke"]>) => demo.gateway.invoke(...args),
+    };
 
     const app = new PorticoMcpApp({
-      gateway: demo.gateway,
-      registry: brokenRegistry,
+      gateway: brokenGateway,
+      registry: demo.registry,
       bridge: demo.bridge,
       gatewaySecret: SECRET,
     });

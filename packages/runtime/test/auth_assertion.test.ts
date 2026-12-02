@@ -436,8 +436,9 @@ describe("readAuthConfigFromEnv：assertion 模式", () => {
 // ---- 经真实 HTTP ----
 
 class UnusedGateway implements GatewayPort {
-  discover(): ReturnType<ReturnType<typeof makeRegistry>["discover"]> {
-    return [];
+  // 不带停用名单的网关：发现结果与注册中心一致（listCapabilities 走网关，见 R10-03）
+  discover(actor: Parameters<GatewayPort["discover"]>[0]): ReturnType<GatewayPort["discover"]> {
+    return makeRegistry().discover(actor);
   }
 
   invoke(): Promise<InvocationResult> {

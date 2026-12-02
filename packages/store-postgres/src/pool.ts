@@ -283,7 +283,8 @@ export class StorePool {
  * M-5（§17）：原来只比 `pg_tables.tableowner = current_user`，漏掉三种情况：
  *   - 通过角色成员关系间接拿到属主权限（`GRANT portico_owner TO portico_app`）；
  *   - schema 本身的属主（能 DROP/CREATE 对象、改 search_path 相关权限）；
- *   - `purge_expired` 与 `audit_events_immutable` 的属主（能改清理逻辑、能删触发器）。
+ *   - 本 schema 下函数的属主（能改清理逻辑、能改触发器函数）。第 10 轮复核 R10-04 起检查**所有**函数，
+ *     原来只查 `purge_expired` 与 `audit_events_immutable`，漏了 0005/0006 新增的触发器函数。
  * 三项都用 `pg_has_role(current_user, owner, 'MEMBER')` 判断：直接属主天然是
  * MEMBER，间接成员也算——这正是要挡的。
  *
@@ -314,7 +315,8 @@ export async function isObjectOwner(pool: StorePool): Promise<boolean> {
            FROM pg_proc p
            JOIN pg_namespace n ON n.oid = p.pronamespace
           WHERE n.nspname = $1
-            AND p.proname IN ('purge_expired', 'audit_events_immutable')
+            -- 第 10 轮复核 R10-04：**所有**函数，不只是清理与审计触发器。
+            -- 例如谁拥有 bump_policy_revision，谁就能把它改成什么也不做，撤销权限就永远不会生效。
             AND pg_has_role(current_user, p.proowner, 'MEMBER')
        )
      ) AS owned`,
