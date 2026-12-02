@@ -9,7 +9,8 @@
  *   - 目录数据在构造时按 runtime 的同一套格式规则校验，不合规就整体拒绝加载；
  *   - 用 Map 存，不用普通对象：`__proto__`、`constructor` 这类键不能命中原型链。
  */
-import { MAX_GROUPS, isValidGroupName, isValidSubjectId } from "@portico/runtime";
+import { MAX_GROUPS, accountKey, isValidGroupName, isValidSubjectId } from "@portico/runtime";
+import type { PolicySource } from "@portico/runtime";
 
 import type { SourcePlatform } from "./assertion-signer.ts";
 
@@ -183,5 +184,39 @@ export class CachedDirectory implements IdentityDirectory {
       expiresAt: now + (entry === null ? this.#negativeTtlMs : this.#positiveTtlMs),
     });
     return entry;
+  }
+}
+
+/**
+ * 从策略来源读目录（db 模式，Console 设计 §5.3）。
+ *
+ * 来源本身每 10 秒刷新，所以这里不再加缓存：停用员工、改账号、移出组，最多一个刷新周期生效。
+ * 未登记、已停用、或者来源不是 authoritative（code 模式）时一律返回 null。
+ */
+export class PolicyDirectory implements IdentityDirectory {
+  readonly #source: PolicySource;
+
+  constructor(source: PolicySource) {
+    this.#source = source;
+  }
+
+  lookup(platform: SourcePlatform, platformUserId: string): Promise<DirectoryEntry | null> {
+    const set = this.#source.current();
+    if (!set.authoritative) {
+      return Promise.resolve(null);
+    }
+    const subjectId = set.accounts.get(accountKey(platform, platformUserId));
+    if (subjectId === undefined) {
+      return Promise.resolve(null);
+    }
+    const subject = set.subjects.get(subjectId);
+    if (subject?.status !== "active") {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve({
+      subjectId,
+      displayName: subject.displayName,
+      groups: [...(set.memberships.get(subjectId) ?? [])].sort(),
+    });
   }
 }

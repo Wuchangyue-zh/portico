@@ -150,6 +150,8 @@ export interface OpenedStores {
   readonly audit: AuditSink;
   readonly idempotency: IdempotencyStore;
   readonly warnings: readonly string[];
+  /** Postgres 模式下的连接池（db 策略来源要用同一个池）；内存模式为 null。 */
+  readonly pool: StorePool | null;
   /** Postgres 模式下才有；内存模式是个空实现。 */
   close(): Promise<void>;
 }
@@ -193,6 +195,7 @@ export async function openStoresFromEnv(
       audit: new MemoryAuditSink(),
       idempotency: new MemoryIdempotencyStore(),
       warnings: plan.warnings,
+      pool: null,
       close: (): Promise<void> => Promise.resolve(),
     };
   }
@@ -226,6 +229,7 @@ export async function openStoresFromEnv(
       audit: new PostgresAuditSink(pool),
       idempotency: new PostgresIdempotencyStore(pool),
       warnings: [...plan.warnings, ...checked.warnings],
+      pool,
       close: (): Promise<void> => pool.close(),
     };
   } catch (error) {

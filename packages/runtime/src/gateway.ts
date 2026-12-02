@@ -36,6 +36,7 @@ import type { ClaimResult, IdempotencyRecord, IdempotencyScope, IdempotencyStore
 import { ClaimRaceError, MemoryIdempotencyStore, isKnownIdempotencyState, leaseExpired } from "./idempotency-store.ts";
 import { authorize } from "./policy.ts";
 import type { PolicyDecision } from "./policy.ts";
+import type { AccessGuard } from "./policy-source.ts";
 import type { CapabilityRegistry } from "./registry.ts";
 
 // 审计与幂等的类型定义在各自的模块里；这里重新导出，调用方不必改导入路径。
@@ -143,6 +144,11 @@ export interface LocalGatewayOptions {
    * 没有别的出口，只能记在这里——否则运维完全看不到。
    */
   readonly logger?: (line: string) => void;
+  /**
+   * 停用名单（员工停用、能力临时停用）。在鉴权之前检查，拒绝会写审计。
+   * 缺省不检查（code 策略来源）。
+   */
+  readonly accessGuard?: AccessGuard;
 }
 
 export class LocalGateway implements GatewayPort {
@@ -151,6 +157,7 @@ export class LocalGateway implements GatewayPort {
   readonly #registry: CapabilityRegistry;
   readonly #adapters: AdapterRegistry;
   readonly #logger: (line: string) => void;
+  readonly #guard: AccessGuard | null;
 
   constructor(
     registry: CapabilityRegistry,
@@ -164,6 +171,7 @@ export class LocalGateway implements GatewayPort {
     this.auditor = auditor;
     this.idempotencyStore = idempotencyStore;
     this.#logger = options.logger ?? ((): void => { /* 默认不输出 */ });
+    this.#guard = options.accessGuard ?? null;
   }
 
   #log(event: string, reason: string, traceId: string, extra: Record<string, unknown> = {}): void {
@@ -176,7 +184,12 @@ export class LocalGateway implements GatewayPort {
 
   // ---- 发现 ----
   discover(actor: Actor): CapabilitySummary[] {
-    return this.#registry.discover(actor);
+    const guard = this.#guard;
+    const visible = this.#registry.discover(actor);
+    // 停用的员工看不到任何能力，停用的能力对谁都不可见
+    return guard === null
+      ? visible
+      : visible.filter((summary) => guard.check(actor, summary.capability_id) === null);
   }
 
   // ---- 调用 ----
@@ -864,6 +877,23 @@ export class LocalGateway implements GatewayPort {
     traceId: string,
     started: number,
   ): Promise<PolicyDecision> {
+    // 停用名单先于 policy：员工被停用后，哪怕组权限还在也不能放行
+    const denial = this.#guard?.check(actor, contract.capabilityId) ?? null;
+    if (denial !== null) {
+      // EXIT:26
+      await this.#auditDeny(
+        actor,
+        contract,
+        params,
+        denial.reasonCode,
+        traceId,
+        started,
+        "rejected",
+        denial.message,
+      );
+      throw new Forbidden(denial.message);
+    }
+
     const decision = authorize(actor, contract, params);
     if (decision.allowed) {
       return decision;

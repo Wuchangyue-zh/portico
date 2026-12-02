@@ -26,6 +26,9 @@ import { Unauthorized } from "../errors.ts";
 import { Actor } from "../identity.ts";
 import type { AuthenticatedCaller, Authenticator, PrecheckResult } from "../auth/authenticator.ts";
 import { assertGatewaySecret } from "../auth/secret.ts";
+import type { PolicySource } from "../policy-source.ts";
+
+const NO_GROUPS: ReadonlySet<string> = new Set<string>();
 
 export const HDR_USER_ID = "x-obot-user-id";
 export const HDR_USER_NAME = "x-obot-user-name";
@@ -299,6 +302,20 @@ export class GroupPolicy {
 export class IdentityBridge {
   readonly #groupPolicies: Map<string, GroupPolicy>;
   readonly #orgId: string;
+  /** 非 null 时组策略（以及 db 模式下的组成员关系）每次都从这里读。 */
+  #source: PolicySource | null = null;
+
+  /**
+   * 从策略来源建身份桥（Console 设计 §4）。每次 resolve 都读来源的当前策略，
+   * 所以刷新后的变更对下一次调用立即生效。
+   *
+   * 来源是 authoritative（db 模式）时，**调用方带来的组被忽略**，组成员关系只认库里的。
+   */
+  static fromSource(source: PolicySource, options: { orgId: string }): IdentityBridge {
+    const bridge = new IdentityBridge({}, options);
+    bridge.#source = source;
+    return bridge;
+  }
 
   constructor(groupPolicies: Readonly<Record<string, GroupPolicy>>, options: { orgId: string }) {
     // 用 Map 而不是普通对象：组名来自 IdP，`__proto__`、`constructor` 这类名字
@@ -309,6 +326,9 @@ export class IdentityBridge {
 
   /** 只在测试与配置热更新时用：新增/覆盖一个组的策略。 */
   setGroupPolicy(name: string, policy: GroupPolicy): void {
+    if (this.#source !== null) {
+      throw new Error("身份桥的策略来自外部来源，不能直接修改");
+    }
     this.#groupPolicies.set(name, policy);
   }
 
@@ -325,8 +345,14 @@ export class IdentityBridge {
     const permissions = new Set<string>();
     const scope: Record<string, Set<string>> = Object.create(null) as Record<string, Set<string>>;
 
-    for (const group of caller.groups) {
-      const policy = this.#groupPolicies.get(group);
+    const set = this.#source?.current() ?? null;
+    const groupPolicies: ReadonlyMap<string, GroupPolicy> = set === null ? this.#groupPolicies : set.groups;
+    // db 模式：组成员关系只认库里的，调用方（断言 / IdP 头）带来的组不算数
+    const groups: ReadonlySet<string> =
+      set?.authoritative === true ? (set.memberships.get(caller.subjectId) ?? NO_GROUPS) : caller.groups;
+
+    for (const group of groups) {
+      const policy = groupPolicies.get(group);
       if (policy === undefined) {
         continue; // 未知组不给任何权限
       }
@@ -353,7 +379,7 @@ export class IdentityBridge {
       subjectId: caller.subjectId,
       displayName: caller.displayName,
       orgId: this.#orgId,
-      roles: caller.groups,
+      roles: groups,
       permissions,
       scope: Object.fromEntries(
         Object.entries(scope).filter(([, values]) => values.size > 0),

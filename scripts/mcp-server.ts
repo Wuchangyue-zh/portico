@@ -1,31 +1,42 @@
 /**
- * MCP 服务入口：`pnpm mcp:serve`。
+ * MCP 服务入口：`pnpm mcp:serve`（读取 .env）。
  *
  * 配置全部来自环境变量（PORTICO_GATEWAY_SECRET / PORTICO_ORG_ID / PORTICO_HOST /
  * PORTICO_PORT，以及持久化相关的 PORTICO_DATABASE_URL / PORTICO_ENV /
- * PORTICO_DB_POOL_MAX / PORTICO_DB_SCHEMA）。
+ * PORTICO_DB_POOL_MAX / PORTICO_DB_SCHEMA，策略来源 PORTICO_POLICY_SOURCE）。
  *
  * 启动前先决定审计与幂等落在哪里（持久化设计 §3 / §12 第 7 条）：
  *   - 没有数据库连接串 → 内存实现 + 明确告警；
  *   - 有 → 连上后检查迁移是否最新、账号是不是超级用户；
  *   - 任何一项不通过（生产环境缺连接串、迁移没跑、生产环境用超级用户）→ 退出码 1。
+ *
+ * 策略来源（Console 设计 §4）：
+ *   - code（默认）：组策略来自代码，组成员关系来自调用方；
+ *   - db：员工、组、停用名单都从库里读，每 10 秒检查一次是否有变更。
+ *     需要数据库；**冷启动读不到策略就不启动**。
  */
-import { PorticoError, main, readConfigFromEnv } from "@portico/runtime";
+import { PorticoError, RefreshingPolicySource, main, policySourceModeFromEnv, readConfigFromEnv } from "@portico/runtime";
+import type { PolicySourceMode } from "@portico/runtime";
 import { createDemoApp } from "@portico/mock-legacy";
-import { openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
+import { PostgresPolicyLoader, openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
 
 const log = (message: string): void => {
   console.error(message);
 };
 
-// 第 9 轮复核：先校验不需要连库的配置（密钥、地址、端口）。
+// 第 9 轮复核：先校验不需要连库的配置（密钥、地址、端口、策略来源）。
 // 配置本身有误时根本不该去碰数据库——既省掉一次连接，也避免数据库不可达时
 // 先卡在建连超时上，把真正的原因（比如缺密钥）藏到 5 秒之后。
 let configOk = true;
+let policyMode: PolicySourceMode = "code";
 try {
   readConfigFromEnv(process.env);
+  policyMode = policySourceModeFromEnv(process.env);
+  if (policyMode === "db" && (process.env["PORTICO_DATABASE_URL"] ?? "") === "") {
+    throw new Error("PORTICO_POLICY_SOURCE=db 需要数据库：请设置 PORTICO_DATABASE_URL");
+  }
 } catch (error) {
-  console.error(error instanceof PorticoError ? error.message : String(error));
+  console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
   configOk = false;
 }
@@ -37,7 +48,30 @@ if (configOk) {
   } catch (error) {
     console.error(redactConnectionError(error, process.env["PORTICO_DATABASE_URL"]).message);
     process.exitCode = 1;
-    // 顶层 await 里不能 return，用一个显式的早退块
+    stores = undefined;
+  }
+}
+
+let policy: RefreshingPolicySource | undefined;
+if (stores !== undefined && policyMode === "db") {
+  const pool = stores.pool;
+  try {
+    if (pool === null) {
+      throw new Error("PORTICO_POLICY_SOURCE=db 需要 Postgres 存储");
+    }
+    const orgId = readConfigFromEnv(process.env).orgId;
+    policy = await RefreshingPolicySource.start(new PostgresPolicyLoader(pool, orgId), { log });
+    if (policy.current().subjects.size === 0) {
+      log(`[配置] 策略来源是 db，但组织 ${orgId} 里还没有任何员工：所有调用都会被拒绝。先运行 pnpm console:import。`);
+    }
+  } catch (error) {
+    console.error(
+      error instanceof PorticoError
+        ? error.message
+        : `加载策略失败：${redactConnectionError(error, process.env["PORTICO_DATABASE_URL"]).message}`,
+    );
+    process.exitCode = 1;
+    await stores.close();
     stores = undefined;
   }
 }
@@ -45,10 +79,16 @@ if (configOk) {
 if (stores !== undefined) {
   // 闭包里 let 的收窄会失效，先固定成 const
   const opened = stores;
+  const loaded = policy;
   log(`[配置] 审计与幂等落点：${opened.mode === "postgres" ? "PostgreSQL" : "内存（不持久化）"}`);
+  log(`[配置] 策略来源：${loaded === undefined ? "代码（code）" : `数据库（db，版本 ${String(loaded.current().revision)}）`}`);
   const exitCode = await main({
-    buildApp: (config) => createDemoApp({ ...config, stores: opened }),
-    closeExtra: () => opened.close(),
+    buildApp: (config) =>
+      createDemoApp({ ...config, stores: opened, ...(loaded === undefined ? {} : { policy: loaded }) }),
+    closeExtra: async () => {
+      loaded?.close();
+      await opened.close();
+    },
   });
   process.exitCode = exitCode;
 }

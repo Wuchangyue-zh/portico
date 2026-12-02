@@ -1,7 +1,7 @@
 # Portico Console 设计
 
 - 日期：2026-12-02
-- 状态：**C1 已实施**（2026-12-02，见 §13）；C2–C4 仍为提议
+- 状态：**C1、C2 已实施**（2026-12-02，见 §13）；C3、C4 仍为提议
 - 关联：[V1.2 规划](Portico-规划修订-V1.2-2026-11-26.md) §3（四层形态中的"控制"层）、§8 M2；[持久化设计](Portico-持久化设计-2026-11-30.md)；[认证设计](Portico-认证设计-2026-12-01.md)
 
 ## 1. 为什么现在只写设计，不写代码
@@ -258,3 +258,44 @@ im-bot 的身份目录缓存（现在是 10 分钟） + 断言有效期（现在
   3. 时间一律按北京时间显示和筛选（固定 +08:00），还不支持选择时区。
 - **测试**：Console 共 39 项，其中单元测试 16 项，连真实 Postgres 的端到端测试 23 项（每次在临时 schema 里跑）。端到端测试覆盖：令牌只能用一次 / 过期失效 / 并发兑换只有一个成功、GET 不消耗令牌、空闲超时、撤销角色后立即失效、缺少 auditor 角色返回 403、退出时没有 CSRF 令牌返回 403、跨站 Origin 返回 403、错误的 Host 返回 421、登录限速、不能看到其他组织的数据、107 条记录翻页不漏不重、XSS 转义、CSV 公式注入、导出操作写入审计、日志里没有令牌。全量测试 843 项：831 项通过，12 项是只在 CI 跑的角色测试。
 - **升级顺序**：先运行 `pnpm db:migrate` 把库升到 5，再升级代码。注意：库升到 5 以后，**旧版本的 Runtime 和 im-bot 重启时会因为库版本比代码新而拒绝启动**（这是持久化设计 §14 的规定），正在运行的进程不受影响。所以迁移和升级代码要放在同一个维护窗口里做。
+
+### C2（2026-12-02）
+- **迁移 0006**（`0006_policy.sql`）：新增 `subjects`、`subject_accounts`、`policy_groups`、`group_members`、`group_permissions`、`group_scopes`、`capability_overrides`、`policy_revisions`、`policy_snapshots` 九张表。
+  - 员工（工号）和平台账号分成两张表：同一个工号可以同时有企业微信和钉钉账号，停用以工号为单位。
+  - 这些策略表的任何一行有增、删、改，都由**触发器**把 `policy_revisions.revision` 加 1。不依赖应用"记得加 1"，所以手工改库也不会漏掉。
+  - 快照只能追加，UPDATE 和 DELETE 都会被拒绝。
+  - 生产环境的角色如果已经存在，迁移时自动授权：Runtime 和 im-bot（`portico_app`）只读，`portico_console` 可读写。
+- **策略来源**由环境变量 `PORTICO_POLICY_SOURCE` 选择，取值 `code` 或 `db`，默认 `code`，现有测试和演示的行为不变。
+  - runtime 新增 `policy-source.ts`：`PolicySet`、`RefreshingPolicySource`（每 10 秒查一次版本号，变了才重新加载；冷启动加载失败就抛错，让进程不启动；运行中刷新失败则沿用当前策略，只记录错误类别）、`PolicyGuard`（停用名单检查）。
+  - store-postgres 新增 `PostgresPolicyLoader`：在一个**可重复读的只读事务**里读全部策略表，保证读到的是同一时刻的一致快照。
+  - `IdentityBridge.fromSource()`：每次解析身份都读当前策略。
+- **§5.3 第 4 点已定：db 模式下，组成员关系只认数据库，断言和 IdP 头里带的组一律忽略。**因此员工停用、移出组、能力停用，最多一个刷新周期（10 秒）就生效，不用等断言过期。断言只负责证明"是谁"，和 identity.ts 开头写的原则一致："令牌里只放'你是谁'"。
+- **网关**：在 policy 判断之前先查停用名单，新增出口 `EXIT:26`。被拒的调用写入审计，`reason_code` 为新增的 `SUBJECT_DISABLED` 或 `CAPABILITY_DISABLED`，原因码清单从 12 个增加到 14 个。被停用的员工或能力在 `discover` 里也看不到。Console 只能把能力收紧，不能让契约里不可用的能力变得可用。
+- **im-bot**：
+  - db 模式改用 `PolicyDirectory`，直接读取共享的策略来源，不再另加缓存，生效时间与 Runtime 一样是 10 秒。
+  - db 模式下如果同时配置了 `PORTICO_BOT_DIRECTORY`，启动报错，避免出现两份数据不知道以哪份为准。
+  - 启动时做 preflight 检查。
+- **命令行**：
+  - `console:import <文件> [--apply]`：只用于首次导入，不加 `--apply` 只预览；库里已有数据时拒绝。
+  - `console:export`：导出当前策略。
+  - `console:subject <工号> disable|enable`：停用或恢复员工。
+  - `console:capability <ID> disable <原因>|enable`：停用或恢复能力。
+  - 所有改动都在同一个事务里完成三件事：加 advisory lock 串行化、写快照、写 `admin_events`。
+  - 示例策略文件：`examples/mock-legacy/policy.demo.json`，内容与 `buildGroupPolicies()` 一致。
+- **与设计不一致的地方**：
+  1. 没有做 `LISTEN/NOTIFY`，只靠轮询。10 秒轮询已经满足生效时间要求；通知在连接断开时会丢，无论如何都得有轮询兜底。
+  2. 能力停用按能力 ID 停用所有版本，不区分版本号（设计里的表结构带了 version 列，这里去掉了）。
+  3. `console:import` 只能做首次导入。之后的增删组、改权限由 C3 的页面负责，C2 只提供员工停用和能力停用两个最常用的操作。
+- **测试**：新增 runtime 17 项、Console 端到端 10 项、im-bot 4 项。覆盖内容：
+  - 导入后读出的结果与 `buildGroupPolicies()` 等价；同一组调用在 code 和 db 两种模式下结论一致。
+  - db 模式会忽略调用方自己报的组；库里没有的员工一律拒绝。
+  - 停用员工、移出组、停用能力都要刷新后才生效（反向探针：刷新前不生效），恢复后重新放行。
+  - 用假时钟验证"第 10 秒生效、第 9 秒还没生效"。
+  - 触发器：每张表的改动都会让版本号变化，其他组织的改动不影响本组织的版本号。
+  - 导入只能做一次；快照不能改、不能删；导出与导入的内容一致；库里没有任何策略时拒绝所有调用。
+  - 全量测试 875 项，其中 863 项通过，12 项是只在 CI 跑的角色测试。
+- **切换到 db 模式的步骤**：
+  1. `pnpm db:migrate`，把库升到版本 6。
+  2. `pnpm console:import <文件>`，看一遍预览，确认后加上 `--apply` 再执行。
+  3. Runtime 和 im-bot 都设置 `PORTICO_POLICY_SOURCE=db`。im-bot 需要 `PORTICO_DATABASE_URL`，并且要删掉 `PORTICO_BOT_DIRECTORY`。
+  4. 重启两个服务。

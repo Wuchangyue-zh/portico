@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
+import { GroupPolicy, StaticPolicySource, codePolicySet } from "@portico/runtime";
+import type { PolicySet } from "@portico/runtime";
+
 import {
+  PolicyDirectory,
   CachedDirectory,
   DirectoryError,
   StaticDirectory,
@@ -137,5 +141,49 @@ describe("CachedDirectory", () => {
     // a 被淘汰，再查会回源
     await cached.lookup("wecom", "a");
     expect(inner.calls).toBe(4);
+  });
+});
+
+describe("PolicyDirectory（db 模式）", () => {
+  const set = (overrides: Partial<PolicySet> = {}): PolicySet => ({
+    revision: 3,
+    authoritative: true,
+    groups: new Map([["portico-sales-south", new GroupPolicy({ permissions: ["erp.order.read"] })]]),
+    subjects: new Map([
+      ["U-1001", { displayName: "张三", status: "active" as const }],
+      ["U-1002", { displayName: "李四", status: "disabled" as const }],
+    ]),
+    accounts: new Map([
+      ["wecom:zhangsan", "U-1001"],
+      ["wecom:lisi", "U-1002"],
+    ]),
+    memberships: new Map([["U-1001", new Set(["portico-sales-south"])]]),
+    disabledCapabilities: new Map(),
+    ...overrides,
+  });
+
+  it("按平台账号查到工号、姓名与组", async () => {
+    const directory = new PolicyDirectory(new StaticPolicySource(set()));
+    expect(await directory.lookup("wecom", "zhangsan")).toEqual({
+      subjectId: "U-1001",
+      displayName: "张三",
+      groups: ["portico-sales-south"],
+    });
+  });
+
+  it("停用的员工、没登记的账号、别的平台：查不到", async () => {
+    const directory = new PolicyDirectory(new StaticPolicySource(set()));
+    expect(await directory.lookup("wecom", "lisi")).toBeNull();
+    expect(await directory.lookup("wecom", "wangwu")).toBeNull();
+    expect(await directory.lookup("dingtalk", "zhangsan")).toBeNull();
+  });
+
+  it("来源更新后立即生效；code 模式的来源一律查不到", async () => {
+    const source = new StaticPolicySource(set());
+    const directory = new PolicyDirectory(source);
+    source.replace(set({ accounts: new Map() }));
+    expect(await directory.lookup("wecom", "zhangsan")).toBeNull();
+    source.replace(codePolicySet({}));
+    expect(await directory.lookup("wecom", "zhangsan")).toBeNull();
   });
 });

@@ -72,6 +72,13 @@ importers:
       '@portico/store-postgres':
         specifier: workspace:*
         version: link:../store-postgres
+    devDependencies:
+      '@portico/mock-legacy':
+        specifier: workspace:*
+        version: link:../../examples/mock-legacy
+      '@types/pg':
+        specifier: ^8.15.6
+        version: 8.23.1
 
   packages/contract:
     dependencies:

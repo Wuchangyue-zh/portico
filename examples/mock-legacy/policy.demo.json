@@ -1,0 +1,25 @@
+{
+  "groups": {
+    "portico-readonly": {
+      "description": "只读：只能查订单",
+      "permissions": ["erp.order.read"],
+      "scope": { "customer_owner": ["*"], "region": ["south-china"] }
+    },
+    "portico-sales-north": {
+      "description": "华北销售",
+      "permissions": ["crm.customer.read", "crm.customer.write", "erp.order.read"],
+      "scope": { "customer_owner": ["*"], "region": ["north-china"] }
+    },
+    "portico-sales-south": {
+      "description": "华南销售",
+      "permissions": ["crm.customer.read", "crm.customer.write", "erp.order.read"],
+      "scope": { "customer_owner": ["*"], "region": ["south-china"] }
+    }
+  },
+  "employees": [
+    { "subject_id": "U-1001", "name": "华南销售", "groups": ["portico-sales-south"], "accounts": {} },
+    { "subject_id": "U-1002", "name": "华北销售", "groups": ["portico-sales-north"], "accounts": {} },
+    { "subject_id": "U-1003", "name": "只读实习生", "groups": ["portico-readonly"], "accounts": {} }
+  ],
+  "disabled_capabilities": {}
+}

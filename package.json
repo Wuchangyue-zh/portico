@@ -29,7 +29,11 @@
     "console:grant": "node --env-file-if-exists=.env packages/console/src/cli.ts grant",
     "console:revoke": "node --env-file-if-exists=.env packages/console/src/cli.ts revoke",
     "console:roles": "node --env-file-if-exists=.env packages/console/src/cli.ts roles",
-    "console:login-link": "node --env-file-if-exists=.env packages/console/src/cli.ts login-link"
+    "console:login-link": "node --env-file-if-exists=.env packages/console/src/cli.ts login-link",
+    "console:import": "node --env-file-if-exists=.env packages/console/src/cli.ts import",
+    "console:export": "node --env-file-if-exists=.env packages/console/src/cli.ts export",
+    "console:subject": "node --env-file-if-exists=.env packages/console/src/cli.ts subject",
+    "console:capability": "node --env-file-if-exists=.env packages/console/src/cli.ts capability"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
