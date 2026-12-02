@@ -12,6 +12,7 @@
  *     pnpm console:export                        打印库里的当前策略（与导入文件同格式）
  *     pnpm console:subject <工号> disable|enable  停用 / 恢复员工（10 秒内生效）
  *     pnpm console:capability <能力ID> disable <原因> | enable
+ *     pnpm console:account <工号> wecom|dingtalk <userid|->   绑定或解绑平台账号（页面上不能改，见 R10-08）
  *
  * 角色只能从这里授予：Console 页面上没有授权入口，被盗的会话没法给自己升级。
  * 所有变更都写进 admin_events，执行人记为 "cli"。
@@ -24,6 +25,8 @@ import { ConsoleConfigError, checkSubjectId, parseConsoleConfig } from "./config
 import type { ConsoleConfig } from "./config.ts";
 import {
   PolicyAdminError,
+  readPolicy,
+  replacePolicy,
   disableCapability,
   enableCapability,
   exportPolicyWith,
@@ -43,7 +46,8 @@ const USAGE = `用法：
   pnpm console:export
   pnpm console:subject <工号> disable|enable
   pnpm console:capability <能力ID> disable <原因>
-  pnpm console:capability <能力ID> enable`;
+  pnpm console:capability <能力ID> enable
+  pnpm console:account <工号> wecom|dingtalk <userid>    （userid 写 - 表示解绑）`;
 
 class UsageError extends Error {}
 
@@ -186,13 +190,50 @@ async function policyCommand(
       }
       throw new UsageError();
     }
+    case "account": {
+      const subjectId = checkSubjectId(args[0]);
+      const platform = args[1];
+      const userId = args[2] ?? "";
+      if ((platform !== "wecom" && platform !== "dingtalk") || userId === "") {
+        throw new UsageError();
+      }
+      const { revision, policy } = await readPolicy(pool, config.orgId);
+      const employee = policy.employees.find((item) => item.subjectId === subjectId);
+      if (employee === undefined) {
+        console.error(`没有员工 ${subjectId}`);
+        return 1;
+      }
+      const accounts: Record<string, string> = {};
+      for (const [key, value] of Object.entries(employee.accounts)) {
+        if (key !== platform && typeof value === "string") {
+          accounts[key] = value;
+        }
+      }
+      if (userId !== "-") {
+        accounts[platform] = userId;
+      }
+      const target = {
+        ...policy,
+        employees: policy.employees.map((item) => (item.subjectId === subjectId ? { ...item, accounts } : item)),
+      };
+      const result = await replacePolicy(pool, config.orgId, target, revision, "cli", new Date(), "policy.account_update", {
+        subject: subjectId,
+        platform,
+      });
+      console.log(
+        result === null
+          ? `无变化：${subjectId} 的 ${platform} 账号本来就是这样`
+          : `已${userId === "-" ? "解绑" : "绑定"} ${subjectId} 的 ${platform} 账号，策略版本 ${String(result.revision)}，10 秒内生效`,
+      );
+      return 0;
+    }
     default:
       throw new UsageError();
   }
 }
 
 const ROLE_COMMANDS = new Set(["grant", "revoke", "roles", "login-link"]);
-const POLICY_COMMANDS = new Set(["import", "export", "subject", "capability"]);
+const POLICY_COMMANDS = new Set(["import", "export", "subject", "capability", "account"]);
 
 async function run(args: readonly string[]): Promise<number> {
   const [command = "", ...rest] = args;

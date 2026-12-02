@@ -51,6 +51,18 @@ export interface AdminEventInput {
   readonly detail?: Readonly<Record<string, unknown>>;
 }
 
+export interface ConsumerStatus {
+  readonly revision: number;
+  /** 当前版本的快照写入至今多少秒；没有快照（例如手工改库）时为 null。 */
+  readonly revisionAgeSeconds: number | null;
+  readonly consumers: readonly {
+    readonly consumer: string;
+    readonly instance: string;
+    readonly revision: number;
+    readonly ageSeconds: number;
+  }[];
+}
+
 export interface AdminEventRow {
   readonly eventId: string;
   readonly occurredAt: Date;
@@ -362,6 +374,43 @@ export class ConsoleStore {
       target: row.target,
       detail: typeof row.detail === "object" && row.detail !== null ? (row.detail as Record<string, unknown>) : {},
     }));
+  }
+
+  /**
+   * 策略使用方（Runtime、im-bot）的心跳，以及当前版本生效了多久（第 10 轮复核 R10-09）。
+   * 时间差都在数据库里算，不受 Console 进程时钟影响。
+   */
+  async consumerStatus(orgId: string): Promise<ConsumerStatus> {
+    const consumers = await this.#pool.query<{
+      consumer: string;
+      instance: string;
+      revision: string;
+      age_seconds: number;
+    }>(
+      `SELECT consumer, instance, revision::text AS revision,
+              EXTRACT(EPOCH FROM (now() - seen_at))::float8 AS age_seconds
+         FROM policy_consumers WHERE org_id = $1 ORDER BY consumer, instance`,
+      [orgId],
+    );
+    const current = await this.#pool.query<{ revision: string; age_seconds: number | null }>(
+      `SELECT r.revision::text AS revision,
+              EXTRACT(EPOCH FROM (now() - s.created_at))::float8 AS age_seconds
+         FROM policy_revisions r
+         LEFT JOIN policy_snapshots s ON s.org_id = r.org_id AND s.revision = r.revision
+        WHERE r.org_id = $1`,
+      [orgId],
+    );
+    const row = current.rows[0];
+    return {
+      revision: row === undefined ? 0 : Number(row.revision),
+      revisionAgeSeconds: row?.age_seconds ?? null,
+      consumers: consumers.rows.map((consumer) => ({
+        consumer: consumer.consumer,
+        instance: consumer.instance,
+        revision: Number(consumer.revision),
+        ageSeconds: consumer.age_seconds,
+      })),
+    };
   }
 
   // ---- 审计查询（只读） ----

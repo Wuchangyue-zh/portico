@@ -330,3 +330,9 @@ im-bot 的身份目录缓存（现在是 10 分钟） + 断言有效期（现在
 ### 第 10 轮复核修复（2026-12-02）
 - **R10-03**：MCP 的 `list_capabilities` 原来直接问注册中心，不经过停用名单，所以"被停用的员工或能力在发现列表里也看不到"在 MCP 这条路径上不成立。现在 `PorticoMcpApp.listCapabilities` 改走 `gateway.discover`，与网关的过滤一致。新增经真实 MCP 客户端调用 `list_capabilities` 的测试（`examples/mock-legacy/test/mcp_policy.test.ts`）。
 - **R10-04**：生产角色补齐，见上面 C1 第 2 条与部署手册 §4.1；属主检查改为覆盖本 schema 下所有函数（以前只查 `purge_expired` 与 `audit_events_immutable`，漏了 `bump_policy_revision` 等）。CI 的角色测试新增 4 项。
+- **建议项（同日）**：
+  - R10-07：组名禁用 `__proto__` / `constructor` / `prototype`，导出改用 null 原型对象。
+  - R10-08：已有员工的平台账号不能在页面上修改。服务端在生成草稿时会再检查一次，除回滚外的任何页面操作只要改了已有员工的账号就拒绝。改账号只能用 `pnpm console:account`。
+  - R10-09：迁移 0007 新增 `policy_consumers`。db 模式的 Runtime 和 im-bot 每个刷新周期写一次心跳，Console 管理页顶部显示使用方状态，没有 Runtime 或有落后的进程时显示警告。
+  - R10-13：登录后进入 `/`，再按角色分流。
+  - 测试：原来"模拟不调用适配器"那项是空转测试，改成静态检查 `policy-model.ts` 不引用任何执行路径。新增机器人与 Runtime 共用 db 策略的联合测试（`im-bot/test/joint-db.test.ts`）。

@@ -150,19 +150,32 @@ export interface RefreshingPolicySourceOptions {
   readonly intervalMs?: number;
   /** 一行一个 JSON。缺省不输出。 */
   readonly log?: (line: string) => void;
+  /**
+   * 每个刷新周期成功后调用一次（启动时也调一次），参数是当前已加载的版本号。
+   * 用来写心跳，让 Console 看得到"谁加载到了哪个版本"（第 10 轮复核 R10-09）。
+   * 失败只记日志，不影响策略本身。
+   */
+  readonly heartbeat?: (revision: number) => Promise<void>;
 }
 
 export class RefreshingPolicySource implements PolicySource {
   readonly #loader: PolicyLoader;
   readonly #log: (line: string) => void;
+  readonly #heartbeat: ((revision: number) => Promise<void>) | null;
   #set: PolicySet;
   #timer: ReturnType<typeof setInterval> | undefined;
   #inflight: Promise<boolean> | null = null;
 
-  private constructor(loader: PolicyLoader, set: PolicySet, log: (line: string) => void) {
+  private constructor(
+    loader: PolicyLoader,
+    set: PolicySet,
+    log: (line: string) => void,
+    heartbeat: ((revision: number) => Promise<void>) | null,
+  ) {
     this.#loader = loader;
     this.#set = set;
     this.#log = log;
+    this.#heartbeat = heartbeat;
   }
 
   /**
@@ -177,8 +190,14 @@ export class RefreshingPolicySource implements PolicySource {
       throw new ValidationError("策略刷新间隔必须是不小于 100 的整数毫秒");
     }
     const set = await loader.load();
-    const source = new RefreshingPolicySource(loader, set, options.log ?? ((): void => undefined));
+    const source = new RefreshingPolicySource(
+      loader,
+      set,
+      options.log ?? ((): void => undefined),
+      options.heartbeat ?? null,
+    );
     source.#emit({ event: "policy.loaded", revision: set.revision, subjects: set.subjects.size, groups: set.groups.size });
+    await source.#beat();
     const timer = setInterval(() => {
       void source.refresh();
     }, intervalMs);
@@ -216,12 +235,14 @@ export class RefreshingPolicySource implements PolicySource {
     try {
       const revision = await this.#loader.revision();
       if (revision === this.#set.revision) {
+        await this.#beat();
         return false;
       }
       const next = await this.#loader.load();
       const previous = this.#set.revision;
       this.#set = next;
       this.#emit({ event: "policy.reloaded", from: previous, revision: next.revision });
+      await this.#beat();
       return true;
     } catch (error) {
       // 只记错误类别：数据库错误文案里可能有主机名与账号
@@ -231,6 +252,18 @@ export class RefreshingPolicySource implements PolicySource {
         keeping_revision: this.#set.revision,
       });
       return false;
+    }
+  }
+
+  /** 写心跳。失败只记日志：心跳是给人看的，不能拖垮策略刷新。 */
+  async #beat(): Promise<void> {
+    if (this.#heartbeat === null) {
+      return;
+    }
+    try {
+      await this.#heartbeat(this.#set.revision);
+    } catch (error) {
+      this.#emit({ event: "policy.heartbeat_failed", error: error instanceof Error ? error.name : "unknown" });
     }
   }
 

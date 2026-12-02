@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { jwtVerify, importJWK } from "jose";
 
-import { AssertionSigner, BotConfigError, generateBotKeyPair, parseBotConfig } from "../src/index.ts";
+import { AssertionSigner, BotConfigError, McpPorticoConnector, generateBotKeyPair, parseBotConfig } from "../src/index.ts";
 
 const LLM_CREDENTIAL = "llm-credential-for-test";
 const APP_SECRET = "app-secret-for-test";
@@ -85,6 +85,26 @@ describe("parseBotConfig", () => {
     expect(config.directory).toBeNull();
     expect(config.orgId).toBe("org-demo");
     expect(() => parseBotConfig({ ...env, PORTICO_POLICY_SOURCE: "file" })).toThrow(/PORTICO_POLICY_SOURCE/);
+  });
+
+  it("R10-05 / R10-11：读 PORTICO_DB_SCHEMA；明文 http 开关默认关闭，只接受 0 或 1", async () => {
+    const env = await fullEnv();
+    expect(parseBotConfig(env).dbSchema).toBeUndefined();
+    expect(parseBotConfig({ ...env, PORTICO_DB_SCHEMA: "portico_pilot" }).dbSchema).toBe("portico_pilot");
+    expect(parseBotConfig(env).allowInsecurePorticoUrl).toBe(false);
+    expect(parseBotConfig({ ...env, PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL: "1" }).allowInsecurePorticoUrl).toBe(true);
+    expect(() => parseBotConfig({ ...env, PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL: "yes" })).toThrow(
+      /PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL/,
+    );
+  });
+
+  it("R10-11：Portico 地址不是本机时必须 https；本机 http、显式放行的 http 可以", () => {
+    expect(() => new McpPorticoConnector("http://10.0.0.5:8099/mcp")).toThrow(/必须用 https/);
+    expect(() => new McpPorticoConnector("http://portico.internal/mcp")).toThrow(/必须用 https/);
+    expect(() => new McpPorticoConnector("https://portico.internal/mcp")).not.toThrow();
+    expect(() => new McpPorticoConnector("http://127.0.0.1:8099/mcp")).not.toThrow();
+    expect(() => new McpPorticoConnector("http://localhost:8099/mcp")).not.toThrow();
+    expect(() => new McpPorticoConnector("http://10.0.0.5:8099/mcp", { allowInsecureHttp: true })).not.toThrow();
   });
 
   it("值不合规时，错误信息不回显任何值", async () => {

@@ -252,7 +252,11 @@ maybeDescribe("Console（临时 schema）", () => {
       // 预览之后令牌仍可用
       const posted = await request("/login", form({ token }));
       expect(posted.status).toBe(303);
-      expect(posted.headers.get("location")).toBe("/audit");
+      expect(posted.headers.get("location")).toBe("/");
+      const cookieHeader = posted.cookies.map((line) => line.split(";")[0] ?? "").join("; ");
+      // / 按角色分流：auditor → /audit
+      const root = await request("/", { cookie: cookieHeader });
+      expect(root.headers.get("location")).toBe("/audit");
       const cookies = posted.cookies.join("\n");
       expect(cookies).toContain(`${SESSION_COOKIE}=`);
       expect(cookies).toMatch(/HttpOnly/);
@@ -287,9 +291,10 @@ maybeDescribe("Console（临时 schema）", () => {
       expect((await request("/audit", { cookie })).status).toBe(303);
     });
 
-    it("只有 admin 没有 auditor：审计页 403", async () => {
+    it("只有 admin 没有 auditor：审计页 403；登录后的首页分流到员工页（R10-13）", async () => {
       const { cookie } = await login("U-2", ["admin"]);
       expect((await request("/audit", { cookie })).status).toBe(403);
+      expect((await request("/", { cookie })).headers.get("location")).toBe("/employees");
     });
 
     it("退出：没有 CSRF 令牌 403；带上才成功，之后会话失效", async () => {

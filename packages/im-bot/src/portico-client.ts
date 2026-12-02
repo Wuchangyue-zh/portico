@@ -136,10 +136,16 @@ class McpPorticoSession implements PorticoSession {
   }
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 export class McpPorticoConnector implements PorticoConnector {
   readonly #url: URL;
 
-  constructor(url: string) {
+  /**
+   * `allowInsecureHttp`：允许用明文 http 连接非本机地址。默认不允许（第 10 轮复核 R10-11）：
+   * 断言在有效期内可以重放，只能走 https，或者本机回环。
+   */
+  constructor(url: string, options: { readonly allowInsecureHttp?: boolean } = {}) {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -151,6 +157,12 @@ export class McpPorticoConnector implements PorticoConnector {
     }
     if (parsed.username !== "" || parsed.password !== "") {
       throw new Error("Portico 的 MCP 地址不能带账号");
+    }
+    if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(parsed.hostname) && options.allowInsecureHttp !== true) {
+      throw new Error(
+        "Portico 的 MCP 地址不是本机时必须用 https：调用人断言在有效期内可以重放，不能明文传输。" +
+          "确实在隔离内网里、要用 http 时，设置 PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL=1。",
+      );
     }
     this.#url = parsed;
   }

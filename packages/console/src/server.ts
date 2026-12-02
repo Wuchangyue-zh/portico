@@ -312,7 +312,8 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
     );
     emit({ event: "console.login" });
     const maxAge = Math.floor((created.expiresAt.getTime() - now().getTime()) / 1000);
-    redirect(response, "/audit", {
+    // 跳到 /，由 / 按角色分流：只有 admin 的人不该先看到一个 403（第 10 轮复核 R10-13）
+    redirect(response, "/", {
       "set-cookie": [cookie(SESSION_COOKIE, created.sessionId, maxAge), cookie(CSRF_COOKIE, created.csrfToken, maxAge)],
     });
   };
@@ -372,7 +373,18 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
     }
     if (method === "GET" && path === "/") {
       const auth = await authenticate(request);
-      redirect(response, auth !== null && !auth.roles.includes("auditor") && auth.roles.includes("admin") ? "/employees" : "/audit");
+      if (auth === null) {
+        redirect(response, "/login");
+        return;
+      }
+      if (auth.roles.includes("auditor")) {
+        redirect(response, "/audit");
+      } else if (auth.roles.includes("admin")) {
+        redirect(response, "/employees");
+      } else {
+        const viewer = withCsrf(request, { subjectId: auth.session.subjectId, roles: auth.roles, csrfToken: null }, auth.session);
+        page(response, 200, messagePage("没有可用页面", "operator 角色的待核对页面还没有提供，请在服务器上用 pnpm db:uncertain 处理。", viewer));
+      }
       return;
     }
     if (path === "/login") {

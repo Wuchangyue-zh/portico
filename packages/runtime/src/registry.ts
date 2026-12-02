@@ -99,15 +99,25 @@ export class CapabilityRegistry {
       .map((entry) => entry.contract);
   }
 
+  /**
+   * 不指定版本时调用的那个版本：**已发布版本里的最高版本**；一个已发布的都没有时，才退回全部版本里的最高版本
+   * （这时它必然不可发现，调用方会按"不存在或无权访问"处理）。
+   *
+   * 第 10 轮复核 R10-06：原来不看发布状态，只要注册了一个更高的草稿版本（例如 1.3.0 草稿 + 1.2.0 已发布），
+   * 调用就会选中草稿并因不可发现而拒绝，已发布的 1.2.0 永远调不到；tools/list 也会展示草稿的 schema。
+   */
   latest(capabilityId: string): CapabilityContract | null {
     const candidates = this.versions(capabilityId);
-    let best: CapabilityContract | null = null;
-    for (const candidate of candidates) {
-      if (best === null || compareVersionTuple(candidate.versionTuple, best.versionTuple) > 0) {
-        best = candidate;
+    const highest = (list: readonly CapabilityContract[]): CapabilityContract | null => {
+      let best: CapabilityContract | null = null;
+      for (const candidate of list) {
+        if (best === null || compareVersionTuple(candidate.versionTuple, best.versionTuple) > 0) {
+          best = candidate;
+        }
       }
-    }
-    return best;
+      return best;
+    };
+    return highest(candidates.filter((contract) => contract.status === "published")) ?? highest(candidates);
   }
 
   get(capabilityId: string, version: string): CapabilityContract | null {

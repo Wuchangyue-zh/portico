@@ -107,6 +107,12 @@ jobs:
       - name: Build image
         run: docker build -f docs/deploy/Dockerfile -t portico:ci .
 
+      # R10-10：同一个镜像里机器人与 Console 的依赖也要装好（只验证能加载，不启动服务）
+      - name: Image can load im-bot and console
+        run: |
+          docker run --rm portico:ci node -e "Promise.all([import('@portico/im-bot'), import('@portico/console')]).then(() => console.log('ok'))" 2>&1 | tee /tmp/load.txt
+          grep -q '^ok$' /tmp/load.txt
+
       - name: Start container
         run: |
           docker run -d --name portico-ci             -p 127.0.0.1:8099:8099             -e PORTICO_GATEWAY_SECRET=ci-docker-secret-0123456789             portico:ci

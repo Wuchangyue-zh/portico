@@ -124,10 +124,16 @@ export function employeeForm(
       <option value="active"${current.status === "active" ? html` selected` : ""}>在职</option>
       <option value="disabled"${current.status === "disabled" ? html` selected` : ""}>停用</option>
     </select>
-    <label for="wecom">企业微信 userid</label>
+    ${
+      isNew
+        ? html`<label for="wecom">企业微信 userid</label>
     <input id="wecom" name="wecom" value="${current.accounts.wecom ?? ""}" maxlength="128">
     <label for="dingtalk">钉钉 userid</label>
-    <input id="dingtalk" name="dingtalk" value="${current.accounts.dingtalk ?? ""}" maxlength="128">
+    <input id="dingtalk" name="dingtalk" value="${current.accounts.dingtalk ?? ""}" maxlength="128">`
+        : html`<span>平台账号</span>
+    <div>${PLATFORMS.map((platform) => (current.accounts[platform] === undefined ? "" : html`<div>${platform}: ${current.accounts[platform]}</div>`))}
+    <div class="muted">已有员工的平台账号不能在页面上修改（防止把别人的工号绑到自己的账号上冒充）。请在服务器上执行 pnpm console:account &lt;工号&gt; wecom &lt;userid&gt;。</div></div>`
+    }
     <span>所属组</span>
     <div>${[...policy.groups.keys()].sort().map(
       (group) =>

@@ -298,20 +298,25 @@ maybeDescribe("C3：管理页面（临时 schema）", () => {
         ["subject_id", "U-1001"],
         ["name", "华南销售"],
         ["status", "active"],
-        ["wecom", "zhangsan"],
         ["groups", "portico-sales-south"],
+        ["groups", "portico-readonly"],
       ]);
       const preview = await request(draft, { cookie: admin.cookie });
-      expect(preview.text).toContain("平台账号");
+      expect(preview.text).toContain("组 增加：portico-readonly");
       expect(preview.text).toContain("影响 1 名员工");
       // 预览阶段没有写库
-      expect((await readPolicy(activePool(), ORG)).policy.employees.find((employee) => employee.subjectId === "U-1001")?.accounts.wecom).toBeUndefined();
+      expect((await readPolicy(activePool(), ORG)).policy.employees.find((employee) => employee.subjectId === "U-1001")?.groups).toEqual([
+        "portico-sales-south",
+      ]);
 
       const applied = await post(admin, `${draft}/apply`, []);
       expect(applied.status).toBe(303);
       expect(applied.location).toBe("/employees");
       const after = await readPolicy(activePool(), ORG);
-      expect(after.policy.employees.find((employee) => employee.subjectId === "U-1001")?.accounts.wecom).toBe("zhangsan");
+      expect(after.policy.employees.find((employee) => employee.subjectId === "U-1001")?.groups).toEqual([
+        "portico-readonly",
+        "portico-sales-south",
+      ]);
 
       const events = await activePool().query<{ admin_subject_id: string }>(
         "SELECT admin_subject_id FROM admin_events WHERE action = 'policy.employee_update'",
@@ -319,6 +324,60 @@ maybeDescribe("C3：管理页面（临时 schema）", () => {
       expect(events.rows.map((row) => row.admin_subject_id)).toEqual(["U-adm"]);
       // 草稿用过就作废
       expect((await post(admin, `${draft}/apply`, [])).status).toBe(404);
+    });
+
+    it("R10-08：编辑已有员工时表单里的平台账号被忽略，库里的账号不变", async () => {
+      const admin = await login("U-adm", ["admin"]);
+      const { revision: r1, policy } = await readPolicy(activePool(), ORG);
+      await replacePolicy(
+        activePool(),
+        ORG,
+        {
+          ...policy,
+          employees: policy.employees.map((employee) =>
+            employee.subjectId === "U-1001" ? { ...employee, accounts: { wecom: "zhangsan" } } : employee,
+          ),
+        },
+        r1,
+        "cli",
+        clock.now,
+        "policy.account_update",
+      );
+      const form = await request("/employees/U-1001", { cookie: admin.cookie });
+      expect(form.text).not.toContain('name="wecom"');
+      expect(form.text).toContain("pnpm console:account");
+
+      // 伪造表单：带上 wecom 字段把账号改成自己的
+      const draft = await propose(admin, "/employees/save", [
+        ["mode", "edit"],
+        ["subject_id", "U-1001"],
+        ["name", "华南销售（改）"],
+        ["status", "active"],
+        ["wecom", "admin-self"],
+        ["groups", "portico-sales-south"],
+      ]);
+      const preview = await request(draft, { cookie: admin.cookie });
+      expect(preview.text).not.toContain("平台账号");
+      await post(admin, `${draft}/apply`, []);
+      const after = (await readPolicy(activePool(), ORG)).policy.employees.find((employee) => employee.subjectId === "U-1001");
+      expect(after?.accounts.wecom).toBe("zhangsan");
+      expect(after?.name).toBe("华南销售（改）");
+    });
+
+    it("R10-09：页面顶部显示策略使用方状态——没有 Runtime 心跳时警告，有了就不警告", async () => {
+      const admin = await login("U-adm", ["admin"]);
+      await activePool().query("DELETE FROM policy_consumers");
+      const without = await request("/employees", { cookie: admin.cookie });
+      expect(without.text).toContain("没有检测到 db 模式的 Runtime");
+
+      const { revision: current } = await readPolicy(activePool(), ORG);
+      await activePool().query(
+        "INSERT INTO policy_consumers (org_id, consumer, instance, revision, seen_at) VALUES ($1, 'runtime', 'host:1', $2, now())",
+        [ORG, current],
+      );
+      const withRuntime = await request("/employees", { cookie: admin.cookie });
+      expect(withRuntime.text).not.toContain("没有检测到 db 模式的 Runtime");
+      await activePool().query("DELETE FROM policy_consumers");
     });
 
     it("草稿绑定会话：同一个人换个会话也打不开", async () => {

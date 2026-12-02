@@ -23,7 +23,8 @@ import {
 } from "@portico/im-bot";
 import type { BotConfig, IdentityDirectory } from "@portico/im-bot";
 import { RefreshingPolicySource } from "@portico/runtime";
-import { PostgresPolicyLoader, StorePool, preflight, redactConnectionError } from "@portico/store-postgres";
+import { PostgresPolicyLoader, StorePool, consumerInstanceId, preflight, redactConnectionError } from "@portico/store-postgres";
+import { hostname } from "node:os";
 
 const log = (line: string): void => {
   console.error(line);
@@ -50,16 +51,34 @@ async function run(): Promise<number> {
   }
 
   // 身份目录：code 模式用静态表（加缓存）；db 模式读数据库，每 10 秒刷新（Console 设计 §5.3）
+  let connector: McpPorticoConnector;
+  try {
+    connector = new McpPorticoConnector(config.porticoUrl, { allowInsecureHttp: config.allowInsecurePorticoUrl });
+  } catch (error) {
+    console.error(`PORTICO_BOT_PORTICO_URL 不可用：${error instanceof Error ? error.message : "未知错误"}`);
+    return 1;
+  }
+
   let directory: IdentityDirectory;
   let directorySize: number;
   let pool: StorePool | null = null;
   let policy: RefreshingPolicySource | null = null;
   if (config.policySource === "db") {
     const databaseUrl = config.databaseUrl ?? "";
-    pool = new StorePool({ connectionString: databaseUrl, max: 2, applicationName: "portico-im-bot" });
+    pool = new StorePool({
+      connectionString: databaseUrl,
+      ...(config.dbSchema === undefined ? {} : { schema: config.dbSchema }),
+      max: 2,
+      applicationName: "portico-im-bot",
+    });
     try {
       await preflight(pool, { schema: pool.schema, env: process.env });
-      policy = await RefreshingPolicySource.start(new PostgresPolicyLoader(pool, config.orgId), { log });
+      const loader = new PostgresPolicyLoader(pool, config.orgId);
+      const instance = consumerInstanceId(hostname(), process.pid);
+      policy = await RefreshingPolicySource.start(loader, {
+        log,
+        heartbeat: (revision) => loader.heartbeat("im-bot", instance, revision),
+      });
     } catch (error) {
       console.error(`加载员工目录失败：${redactConnectionError(error, databaseUrl).message}`);
       await pool.close();
@@ -82,7 +101,7 @@ async function run(): Promise<number> {
   });
   const agent = new Agent({
     signer,
-    connector: new McpPorticoConnector(config.porticoUrl),
+    connector,
     model: new OpenAiCompatibleChatModel(config.llm),
     log,
   });

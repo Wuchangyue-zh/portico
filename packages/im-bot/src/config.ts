@@ -41,6 +41,13 @@ export interface BotConfig {
   readonly directory: StaticDirectory | null;
   /** db 模式才有。 */
   readonly databaseUrl: string | null;
+  /** db 模式的 schema（`PORTICO_DB_SCHEMA`），与 Runtime、Console 一致（第 10 轮复核 R10-05）。 */
+  readonly dbSchema: string | undefined;
+  /**
+   * 允许用明文 http 连接非本机的 Portico（`PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL=1`）。
+   * 默认不允许：断言 5 分钟内可重放，明文传输等于把员工身份交给链路上的任何人（R10-11）。
+   */
+  readonly allowInsecurePorticoUrl: boolean;
   readonly orgId: string;
   readonly porticoUrl: string;
   readonly llm: { readonly baseUrl: string; readonly model: string; readonly credential: string };
@@ -112,6 +119,11 @@ export function parseBotConfig(env: Env): BotConfig {
   }
 
   const orgId = env["PORTICO_ORG_ID"]?.trim() ?? "";
+  const schema = env["PORTICO_DB_SCHEMA"]?.trim() ?? "";
+  const insecure = env["PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL"]?.trim() ?? "";
+  if (insecure !== "" && insecure !== "0" && insecure !== "1") {
+    throw new BotConfigError("PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL 只能是 0 或 1");
+  }
 
   const host = env["PORTICO_BOT_HOST"]?.trim() ?? "";
   return {
@@ -130,6 +142,8 @@ export function parseBotConfig(env: Env): BotConfig {
     policySource,
     directory,
     databaseUrl,
+    dbSchema: schema === "" ? undefined : schema,
+    allowInsecurePorticoUrl: insecure === "1",
     orgId: orgId === "" ? "org-demo" : orgId,
     porticoUrl: required(env, "PORTICO_BOT_PORTICO_URL"),
     llm: {
