@@ -9,6 +9,11 @@
 # 运行：
 #   docker run --rm -p 127.0.0.1:8099:8099 -e PORTICO_GATEWAY_SECRET=... portico:dev
 #
+# 同一个镜像也能跑机器人与 Console（第 10 轮复核 R10-10），换启动命令即可：
+#   docker run ... -p 127.0.0.1:8100:8100 -e PORTICO_BOT_HOST=0.0.0.0 ... portico:dev node scripts/im-bot.ts
+#   docker run ... -p 127.0.0.1:8200:8200 -e PORTICO_CONSOLE_HOST=0.0.0.0 ... portico:dev node packages/console/src/main.ts
+# 环境变量见 .env.example；镜像不带 .env，全部用 -e 或 --env-file 传入。
+#
 # 注意：容器里必须监听 0.0.0.0，所以端口映射要显式绑到 127.0.0.1——
 # 这个端点没有 TLS，不该出现在宿主机的公网接口上。
 
@@ -28,6 +33,8 @@ COPY packages/contract/package.json packages/contract/
 COPY packages/runtime/package.json packages/runtime/
 COPY packages/store-postgres/package.json packages/store-postgres/
 COPY examples/mock-legacy/package.json examples/mock-legacy/
+COPY packages/im-bot/package.json packages/im-bot/
+COPY packages/console/package.json packages/console/
 
 RUN pnpm install --frozen-lockfile --prod=false
 

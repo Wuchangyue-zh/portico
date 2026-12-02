@@ -18,7 +18,9 @@
 import { PorticoError, RefreshingPolicySource, main, policySourceModeFromEnv, readConfigFromEnv } from "@portico/runtime";
 import type { PolicySourceMode } from "@portico/runtime";
 import { createDemoApp } from "@portico/mock-legacy";
-import { PostgresPolicyLoader, openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
+import { hostname } from "node:os";
+
+import { PostgresPolicyLoader, consumerInstanceId, openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
 
 const log = (message: string): void => {
   console.error(message);
@@ -60,7 +62,13 @@ if (stores !== undefined && policyMode === "db") {
       throw new Error("PORTICO_POLICY_SOURCE=db 需要 Postgres 存储");
     }
     const orgId = readConfigFromEnv(process.env).orgId;
-    policy = await RefreshingPolicySource.start(new PostgresPolicyLoader(pool, orgId), { log });
+    const loader = new PostgresPolicyLoader(pool, orgId);
+    const instance = consumerInstanceId(hostname(), process.pid);
+    // 心跳让 Console 看得到 Runtime 确实在 db 模式、加载到了哪个版本（R10-09）
+    policy = await RefreshingPolicySource.start(loader, {
+      log,
+      heartbeat: (revision) => loader.heartbeat("runtime", instance, revision),
+    });
     if (policy.current().subjects.size === 0) {
       log(`[配置] 策略来源是 db，但组织 ${orgId} 里还没有任何员工：所有调用都会被拒绝。先运行 pnpm console:import。`);
     }

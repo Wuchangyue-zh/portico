@@ -271,3 +271,52 @@ describe("RefreshingPolicySource", () => {
     await expect(RefreshingPolicySource.start(new FakeLoader(), { intervalMs: 10 })).rejects.toThrow(ValidationError);
   });
 });
+
+describe("RefreshingPolicySource 心跳（R10-09）", () => {
+  it("启动时与每个刷新周期都写心跳，带当前已加载的版本", async () => {
+    const loader = new FakeLoader();
+    const beats: number[] = [];
+    const source = await RefreshingPolicySource.start(loader, {
+      heartbeat: (revision) => {
+        beats.push(revision);
+        return Promise.resolve();
+      },
+    });
+    expect(beats).toEqual([1]);
+    await source.refresh();
+    loader.current = dbSet({ revision: 2 });
+    await source.refresh();
+    expect(beats).toEqual([1, 1, 2]);
+    source.close();
+  });
+
+  it("心跳失败：只记日志，策略照常刷新", async () => {
+    const loader = new FakeLoader();
+    const logs: string[] = [];
+    const source = await RefreshingPolicySource.start(loader, {
+      log: (line) => logs.push(line),
+      heartbeat: () => Promise.reject(new Error("心跳表不可写")),
+    });
+    loader.current = dbSet({ revision: 2 });
+    expect(await source.refresh()).toBe(true);
+    expect(source.current().revision).toBe(2);
+    expect(logs.join("\n")).toContain("policy.heartbeat_failed");
+    expect(logs.join("\n")).not.toContain("心跳表不可写");
+    source.close();
+  });
+
+  it("加载失败的周期不写心跳（反向探针：只有确实拿到策略才报告版本）", async () => {
+    const loader = new FakeLoader();
+    const beats: number[] = [];
+    const source = await RefreshingPolicySource.start(loader, {
+      heartbeat: (revision) => {
+        beats.push(revision);
+        return Promise.resolve();
+      },
+    });
+    loader.failRevision = true;
+    await source.refresh();
+    expect(beats).toEqual([1]);
+    source.close();
+  });
+});

@@ -1148,11 +1148,21 @@ function auditFailureReason(error: unknown): string {
   return typeof error;
 }
 
-function resourceIdOf(params: Readonly<Record<string, unknown>>): string | null {
+/** 审计里 resource_id 的长度上限。 */
+export const MAX_AUDIT_RESOURCE_ID_LENGTH = 128;
+
+/**
+ * 审计的资源标识。只取字符串、截到 128 字符，其他类型记 null。
+ *
+ * 第 10 轮复核 R10-12：policy 拒绝发生在入参校验之前，这里看到的是模型原样给的参数。
+ * 原来 `String(params[key])` 会把超长字符串、数组、对象原样写进审计（M-1 只修了 reason）。
+ */
+export function resourceIdOf(params: Readonly<Record<string, unknown>>): string | null {
   for (const key of ["customer_id", "order_id", "region"]) {
     // Object.hasOwn：in 会命中原型链，把不属于这次调用的值记进审计
     if (Object.hasOwn(params, key)) {
-      return String(params[key]);
+      const value = params[key];
+      return typeof value === "string" && value !== "" ? value.slice(0, MAX_AUDIT_RESOURCE_ID_LENGTH) : null;
     }
   }
   return null;

@@ -13,6 +13,8 @@ export interface Viewer {
   readonly subjectId: string;
   readonly roles: readonly ConsoleRole[];
   readonly csrfToken: string | null;
+  /** 页面顶部的提示（例如策略使用方的状态）。 */
+  readonly banner?: SafeHtml;
 }
 
 /** 只显示当前角色能用的入口。服务端每个请求另外校验角色，导航只是方便。 */
@@ -59,6 +61,7 @@ export function layout(title: string, viewer: Viewer | null, body: HtmlValue): S
   }
 </header>
 <main>
+${viewer?.banner ?? ""}
 <h1>${title}</h1>
 ${body}
 </main>

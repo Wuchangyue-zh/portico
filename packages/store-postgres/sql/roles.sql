@@ -90,3 +90,7 @@ GRANT SELECT, INSERT, DELETE ON :"schema".console_login_tokens TO portico_maint;
 -- 操作记录只能追加
 GRANT SELECT, INSERT ON :"schema".admin_events TO portico_console;
 GRANT INSERT ON :"schema".admin_events TO portico_maint;
+
+-- ---- 0007：策略使用方心跳（第 10 轮复核 R10-09）----
+GRANT SELECT, INSERT, UPDATE ON :"schema".policy_consumers TO portico_app;
+GRANT SELECT ON :"schema".policy_consumers TO portico_console;

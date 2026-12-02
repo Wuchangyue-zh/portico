@@ -331,6 +331,11 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
         client.query("INSERT INTO schema_migrations (version, name, checksum) VALUES (999, 'x', 'x')"),
       ).rejects.toThrow(/permission denied/i);
       await expect(client.query("SELECT count(*) FROM console_sessions")).rejects.toThrow(/permission denied/i);
+      // 0007：app 能写心跳
+      await client.query(
+        `INSERT INTO policy_consumers (org_id, consumer, instance, revision, seen_at) VALUES ('org-r10', 'runtime', 'host:1', 1, now())
+         ON CONFLICT (org_id, consumer, instance) DO UPDATE SET revision = EXCLUDED.revision, seen_at = EXCLUDED.seen_at`,
+      );
     });
   }, 30_000);
 
@@ -351,6 +356,11 @@ maybeDescribe("roles.sql（临时角色 + 临时 schema）", () => {
         /permission denied|只能追加/i,
       );
       await client.query("SELECT count(*) FROM audit_events");
+      // 0007：console 只读心跳
+      await client.query("SELECT count(*) FROM policy_consumers");
+      await expect(
+        client.query("DELETE FROM policy_consumers"),
+      ).rejects.toThrow(/permission denied/i);
       await expect(
         client.query(
           `INSERT INTO audit_events (event_id, occurred_at, org_id, actor_id, capability_id,

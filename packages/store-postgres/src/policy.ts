@@ -31,6 +31,18 @@ export class PostgresPolicyLoader implements PolicyLoader {
     return row === undefined ? 0 : Number(row.revision);
   }
 
+  /**
+   * 写心跳（第 10 轮复核 R10-09）：`consumer` 是 runtime 或 im-bot，`instance` 区分同一类的不同进程。
+   * 时间用数据库的 now()：Console 也用数据库时间判断"多久没心跳"，两边不受各自时钟偏差影响。
+   */
+  async heartbeat(consumer: "runtime" | "im-bot", instance: string, revision: number): Promise<void> {
+    await this.#pool.query(
+      `INSERT INTO policy_consumers (org_id, consumer, instance, revision, seen_at) VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT (org_id, consumer, instance) DO UPDATE SET revision = EXCLUDED.revision, seen_at = EXCLUDED.seen_at`,
+      [this.#orgId, consumer, instance, revision],
+    );
+  }
+
   async load(): Promise<PolicySet> {
     const org = this.#orgId;
     return this.#pool.transaction(async (client) => {
@@ -128,4 +140,10 @@ export class PostgresPolicyLoader implements PolicyLoader {
       };
     });
   }
+}
+
+/** 心跳里的进程标识：主机名 + 进程号，截成合规的字符集。 */
+export function consumerInstanceId(hostname: string, pid: number): string {
+  const host = hostname.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100) || "host";
+  return `${host}:${String(pid)}`;
 }

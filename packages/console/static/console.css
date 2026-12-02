@@ -66,3 +66,5 @@ textarea { font: inherit; width: 100%; min-height: 3em; }
 .form-grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: start; max-width: 720px; }
 .matrix td, .matrix th { text-align: center; }
 .matrix td:first-child, .matrix th:first-child { text-align: left; }
+.banner { border: 1px solid var(--line); padding: 6px 10px; margin-bottom: 12px; font-size: 13px; }
+.banner.warn { background: #fff8c5; border-color: #d4a72c; }

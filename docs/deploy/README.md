@@ -280,7 +280,7 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 
 ## 4.3 Console（`pnpm console:serve`）
 
-1. 运行 `pnpm db:migrate`，把库升级到最新版本（当前是 6）。库升级后，**连着数据库**的旧版本进程（Runtime；db 模式的 im-bot；Console）重启时会因为库版本比代码新而拒绝启动，所以要和升级代码放在同一个维护窗口里做。code 模式的 im-bot 不连库，不受影响。
+1. 运行 `pnpm db:migrate`，把库升级到最新版本（当前是 7）。库升级后，**连着数据库**的旧版本进程（Runtime；db 模式的 im-bot；Console）重启时会因为库版本比代码新而拒绝启动，所以要和升级代码放在同一个维护窗口里做。code 模式的 im-bot 不连库，不受影响。
 2. 授予角色：`pnpm console:grant <工号> auditor`。Console 页面上没有授权入口，角色只能在服务器上用这个命令授予。生产环境用 `portico_maint` 账号的连接串执行这条命令（`portico_console` 账号没有写 Console 角色的权限）。
 3. 启动：`pnpm console:serve`。默认监听 `127.0.0.1:8200`，浏览器访问地址默认是 `http://localhost:8200`。
 4. 登录：运行 `pnpm console:login-link <工号>`，会打印一个 5 分钟内有效、只能用一次的链接。打开链接后要再点一下"登录"按钮。
@@ -302,6 +302,7 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
    - 停用或恢复员工：`pnpm console:subject <工号> disable` / `pnpm console:subject <工号> enable`
    - 停用或恢复能力：`pnpm console:capability <能力ID> disable <原因>` / `pnpm console:capability <能力ID> enable`
    - 查看当前策略：`pnpm console:export`
+   - 绑定或解绑员工的平台账号：`pnpm console:account <工号> wecom|dingtalk <userid>`（userid 写 `-` 表示解绑）。页面上不能改，见 §4.5
 
    每次改动都会留下快照，并写入 Console 操作记录。
 
@@ -326,7 +327,8 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 ## 4.5 单实例与策略来源（第 10 轮复核补充）
 
 - **只能单实例运行**：机器人的防重放、消息去重、待确认操作，Console 的修改草稿和登录限速，都是进程内状态。多实例部署会让这些检查失效或互相看不见。
-- **容器镜像**（`docs/deploy/Dockerfile`）目前只启动 Runtime（`pnpm mcp:serve`）。机器人和 Console 还没有镜像，需要用 `pnpm bot:serve`、`pnpm console:serve` 单独运行。
-- **Runtime 和机器人的策略来源必须一致**：一边是 db、一边是 code 时，Console 里的员工改动只对 db 那边生效，另一边不会报错，但行为和 Console 显示的不一样。切换时两边一起改、一起重启。
+- **容器镜像**（`docs/deploy/Dockerfile`）默认启动 Runtime。同一个镜像也装好了机器人和 Console 的依赖，换启动命令即可：`node scripts/im-bot.ts`、`node packages/console/src/main.ts`（见 Dockerfile 开头的注释）。CI 会检查镜像里这两个包能加载。
+- **Runtime 和机器人的策略来源必须一致**：一边是 db、一边是 code 时，Console 里的改动只对 db 那边生效。db 模式下两者每 10 秒向 `policy_consumers` 写一次心跳；Console 页面顶部会显示状态：60 秒内没有 db 模式的 Runtime 心跳，或者有进程在新版本写入 30 秒后还停在旧版本，就会给出警告。切换时两边一起改、一起重启。
 - **obot 模式 + db 模式**：obot 模式下调用人的工号取自 Obot 的用户 ID（`x-obot-user-id`），所以 `subjects` 里的工号要填 Obot 用户 ID，否则所有调用都会因"未登记"被拒绝。
-- **Console 的 admin 可以修改员工绑定的企业微信账号**。改成另一个人的 userid，那个人就能以这名员工的身份使用机器人。生产环境要把 admin 角色限制在极少数人，并定期检查操作记录里的 `policy.employee_update`。
+- **员工绑定的平台账号不能在 Console 页面上修改**：页面上改成另一个人的 userid，那个人就能以这名员工的身份使用机器人。新增员工时可以填账号；已有员工要改绑或解绑，只能在服务器上执行 `pnpm console:account <工号> wecom <userid>`（userid 写 `-` 表示解绑），操作会写进 `policy.account_update`。回滚到旧快照会恢复当时的账号，回滚预览里会列出这些变化。
+- **机器人连接 Portico 必须用 https**（本机 `127.0.0.1` / `localhost` 除外）：调用人断言在有效期内可以重放，不能明文传输。确实在隔离内网里要用 http 时，设置 `PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL=1`。

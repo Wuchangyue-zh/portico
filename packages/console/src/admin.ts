@@ -19,6 +19,7 @@ import {
   historyPage,
   simulatePage,
 } from "./admin-pages.ts";
+import { consumerBanner } from "./consumers.ts";
 import { DraftStore } from "./drafts.ts";
 import type { SafeHtml } from "./html.ts";
 import { messagePage } from "./pages.ts";
@@ -72,6 +73,24 @@ function cloneWith(policy: PolicyFile, changes: Partial<PolicyFile>): PolicyFile
   return { ...policy, ...changes };
 }
 
+/** 已有员工里平台账号变了的工号。 */
+export function accountChanges(before: PolicyFile, after: PolicyFile): string[] {
+  const afterBySubject = new Map(after.employees.map((employee) => [employee.subjectId, employee]));
+  const changed: string[] = [];
+  for (const employee of before.employees) {
+    const next = afterBySubject.get(employee.subjectId);
+    const nextAccounts = next?.accounts ?? {};
+    for (const platform of ["wecom", "dingtalk"] as const) {
+      // 目标里没有这个员工 = 停用并清空账号，那是 replacePolicy 的既定语义，不算"改成别人的"
+      if (next !== undefined && employee.accounts[platform] !== nextAccounts[platform]) {
+        changed.push(employee.subjectId);
+        break;
+      }
+    }
+  }
+  return changed;
+}
+
 function splitValues(text: string): string[] {
   return [...new Set(text.split(/[\r\n,]+/).map((value) => value.trim()).filter((value) => value !== ""))].sort();
 }
@@ -87,6 +106,26 @@ export function createAdminRoutes(options: {
   const drafts = options.drafts ?? new DraftStore();
 
   const contracts = (): ReturnType<typeof latestContracts> => latestContracts(registry);
+
+  /**
+   * 角色校验，再在页面顶部附上策略使用方的状态（R10-09）。状态读不出来不影响页面本身。
+   */
+  const requireWithBanner = async (
+    request: IncomingMessage,
+    response: ServerResponse,
+    roles: readonly ConsoleRole[],
+  ): Promise<{ auth: AdminAuth; viewer: Viewer } | null> => {
+    const allowed = await helpers.requireAnyRole(request, response, roles);
+    if (allowed === null) {
+      return null;
+    }
+    try {
+      const status = await store.consumerStatus(allowed.auth.session.orgId);
+      return { ...allowed, viewer: { ...allowed.viewer, banner: consumerBanner(status) } };
+    } catch {
+      return allowed;
+    }
+  };
 
   /** 矩阵的列：契约声明的权限点 + 库里已有但契约没声明的（不让它们在页面上"消失"）。 */
   const matrixPermissions = (policy: PolicyFile): string[] => {
@@ -139,6 +178,13 @@ export function createAdminRoutes(options: {
     } catch (error) {
       return error instanceof PolicyFileError ? error.problems : ["改动不合规"];
     }
+    // R10-08 的总闸：除了回滚，任何页面操作都不能改已有员工的平台账号
+    if (action !== "policy.rollback") {
+      const changed = accountChanges(base.policy, checked);
+      if (changed.length > 0) {
+        return [`页面上不能修改已有员工的平台账号（${changed.join("、")}）。请在服务器上用 pnpm console:account。`];
+      }
+    }
     const draft = drafts.create(
       {
         sessionHash: hashToken(auth.sessionId),
@@ -159,7 +205,7 @@ export function createAdminRoutes(options: {
   // ---- 员工 ----
 
   const employees = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -174,7 +220,7 @@ export function createAdminRoutes(options: {
   };
 
   const employeeEdit = async (request: IncomingMessage, response: ServerResponse, subjectId: string | null): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -192,7 +238,7 @@ export function createAdminRoutes(options: {
   };
 
   const employeeSave = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -207,11 +253,23 @@ export function createAdminRoutes(options: {
     const isNew = single(form, "mode") === "new";
     const subjectId = single(form, "subject_id");
     const exists = base.policy.employees.some((employee) => employee.subjectId === subjectId);
+    // R10-08：已有员工的平台账号不能在页面上改（改成自己的 userid 就能用机器人冒充他）。
+    // 编辑时一律沿用库里的账号；改账号只能在服务器上用 pnpm console:account。
+    const existingEmployee = base.policy.employees.find((employee) => employee.subjectId === subjectId);
     const accounts: Record<string, string> = {};
-    for (const platform of ["wecom", "dingtalk"] as const) {
-      const value = single(form, platform);
-      if (value !== "") {
-        accounts[platform] = value;
+    if (isNew) {
+      for (const platform of ["wecom", "dingtalk"] as const) {
+        const value = single(form, platform);
+        if (value !== "") {
+          accounts[platform] = value;
+        }
+      }
+    } else {
+      for (const platform of ["wecom", "dingtalk"] as const) {
+        const value = existingEmployee?.accounts[platform];
+        if (value !== undefined) {
+          accounts[platform] = value;
+        }
       }
     }
     const raw = {
@@ -276,7 +334,7 @@ export function createAdminRoutes(options: {
   // ---- 组 ----
 
   const groups = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -285,7 +343,7 @@ export function createAdminRoutes(options: {
   };
 
   const matrixSave = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -333,7 +391,7 @@ export function createAdminRoutes(options: {
   };
 
   const groupEdit = async (request: IncomingMessage, response: ServerResponse, name: string | null): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -353,7 +411,7 @@ export function createAdminRoutes(options: {
   };
 
   const groupSave = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -409,7 +467,7 @@ export function createAdminRoutes(options: {
   };
 
   const groupDelete = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -444,7 +502,7 @@ export function createAdminRoutes(options: {
   // ---- 能力 ----
 
   const capabilities = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin", "auditor"]);
+    const allowed = await requireWithBanner(request, response, ["admin", "auditor"]);
     if (allowed === null) {
       return;
     }
@@ -453,7 +511,7 @@ export function createAdminRoutes(options: {
   };
 
   const capabilityToggle = async (request: IncomingMessage, response: ServerResponse, disable: boolean): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -498,7 +556,7 @@ export function createAdminRoutes(options: {
   // ---- 草稿 ----
 
   const draftShow = async (request: IncomingMessage, response: ServerResponse, id: string): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -516,7 +574,7 @@ export function createAdminRoutes(options: {
     id: string,
     apply: boolean,
   ): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -557,7 +615,7 @@ export function createAdminRoutes(options: {
   // ---- 授权模拟 ----
 
   const simulation = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -617,7 +675,7 @@ export function createAdminRoutes(options: {
   // ---- 版本与回滚 ----
 
   const history = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -627,7 +685,7 @@ export function createAdminRoutes(options: {
   };
 
   const rollback = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["admin"]);
+    const allowed = await requireWithBanner(request, response, ["admin"]);
     if (allowed === null) {
       return;
     }
@@ -663,7 +721,7 @@ export function createAdminRoutes(options: {
   // ---- Console 操作记录 ----
 
   const adminEvents = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
-    const allowed = await helpers.requireAnyRole(request, response, ["auditor"]);
+    const allowed = await requireWithBanner(request, response, ["auditor"]);
     if (allowed === null) {
       return;
     }

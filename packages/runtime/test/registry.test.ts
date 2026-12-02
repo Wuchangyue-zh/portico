@@ -102,6 +102,20 @@ describe("registry 的注册期检查", () => {
     ]);
   });
 
+  it("R10-06：latest 优先已发布版本——更高的草稿版本不会挡住已发布的旧版本", () => {
+    const registry = new CapabilityRegistry();
+    const base = publishedErp();
+    registry.register(new CapabilityContract({ ...base.raw, version: "1.2.0" }));
+    registry.register(new CapabilityContract({ ...base.raw, version: "1.3.0", status: "draft" }));
+
+    expect(registry.latest("erp.order.search")?.version).toBe("1.2.0");
+    // 反向探针：全是草稿时仍返回最高的草稿（调用方按不可发现拒绝）
+    const drafts = new CapabilityRegistry();
+    drafts.register(new CapabilityContract({ ...base.raw, version: "1.2.0", status: "draft" }));
+    drafts.register(new CapabilityContract({ ...base.raw, version: "1.3.0", status: "draft" }));
+    expect(drafts.latest("erp.order.search")?.version).toBe("1.3.0");
+  });
+
   it("get 按 id+version 精确取，取不到返回 null", () => {
     const registry = new CapabilityRegistry();
     registry.register(publishedErp());

@@ -16,6 +16,7 @@ export * from "./policy-file.ts";
 export * from "./policy-admin.ts";
 export * from "./policy-model.ts";
 export * from "./drafts.ts";
+export * from "./consumers.ts";
 export * from "./admin.ts";
 export * from "./admin-pages.ts";
 

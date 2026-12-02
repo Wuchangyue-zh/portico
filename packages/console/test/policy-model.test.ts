@@ -18,6 +18,9 @@ import {
   parsePolicyFile,
   policyFileToSet,
   simulate,
+  accountChanges,
+  assessConsumers,
+  policyFileToJson,
   type PolicyFile,
 } from "../src/index.ts";
 
@@ -161,17 +164,18 @@ describe("授权模拟与真实网关结论一致", () => {
     });
   }
 
-  it("模拟不调用适配器：写操作模拟之后，CRM 版本号不变", async () => {
-    const set = policyFileToSet(base, 1);
-    const registry = buildDemoRegistry();
-    for (let index = 0; index < 3; index += 1) {
-      expect(simulate(set, registry, "org-demo", "U-1001", CRM, { customer_id: "C-1001", note: "x", expected_version: 3 }).allowed).toBe(true);
-    }
-    // 模拟之后真调一次：expected_version 仍然是 3 才能成功，说明模拟没有写过
-    const app = createDemoApp({ gatewaySecret: "x".repeat(32), policy: new StaticPolicySource(set) });
-    const actor = app.bridge.resolveCaller({ subjectId: "U-1001", displayName: "U-1001", groups: new Set() });
-    const result = await app.call(actor, CRM, { customer_id: "C-1001", note: "x", expected_version: 3 }, { idempotencyKey: "after-sim" });
-    expect(result.status).toBe("succeeded");
+  it("模拟不调用适配器：policy-model.ts 不引用任何执行路径（静态检查，替换原来的空转测试）", () => {
+    // 原测试新建了一个全新的 mock CRM 再断言 expected_version=3，无论模拟做了什么都会通过（第 10 轮复核测试有效性第 1 条）。
+    // simulate() 不接收网关或适配器；这里锁住"它的源码里也拿不到"：不导入适配器 / 示例包，
+    // 不调用 invoke / call / execute。有人把真实调用接进来，这条就会失败。
+    const source = readFileSync(join(import.meta.dirname, "..", "src", "policy-model.ts"), "utf8");
+    const code = source
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("*") && !line.trim().startsWith("//"))
+      .join("\n");
+    expect(code).not.toMatch(/from "@portico\/mock-legacy"/);
+    expect(code).not.toMatch(/AdapterRegistry|LocalGateway|createDemoApp/);
+    expect(code).not.toMatch(/\.(invoke|call|execute)\(/);
   });
 
   it("不带入参：只判断能不能用与范围", () => {
@@ -179,5 +183,67 @@ describe("授权模拟与真实网关结论一致", () => {
     expect(result.allowed).toBe(true);
     expect(result.scope["region"]).toEqual(["south-china"]);
     expect(result.notes.join("")).toContain("没有做入参校验");
+  });
+});
+
+describe("R10-07：保留组名", () => {
+  it("__proto__ / constructor / prototype 不能当组名", () => {
+    for (const name of ["__proto__", "constructor", "prototype"]) {
+      const raw = JSON.parse(`{"groups": {"${name}": {"permissions": ["erp.order.read"]}}}`) as unknown;
+      expect(() => parsePolicyFile(raw), name).toThrow(/组名不合规/);
+    }
+  });
+
+  it("policyFileToJson 输出的对象不受原型影响：序列化往返不丢组", () => {
+    const json = policyFileToJson(DEMO);
+    const again = parsePolicyFile(JSON.parse(JSON.stringify(json)));
+    expect([...again.groups.keys()].sort()).toEqual([...DEMO.groups.keys()].sort());
+  });
+});
+
+describe("R10-08：accountChanges", () => {
+  it("改已有员工的平台账号会被识别；新增员工、移除员工不算", () => {
+    const bound = withEmployee(DEMO, "U-1001", { accounts: { wecom: "zhangsan" } });
+    expect(accountChanges(bound, withEmployee(bound, "U-1001", { accounts: { wecom: "admin-self" } }))).toEqual(["U-1001"]);
+    expect(accountChanges(bound, withEmployee(bound, "U-1001", { name: "改名" }))).toEqual([]);
+    const added: PolicyFile = {
+      ...bound,
+      employees: [...bound.employees, { subjectId: "U-2001", name: "新人", status: "active", groups: [], accounts: { wecom: "x" } }],
+    };
+    expect(accountChanges(bound, added)).toEqual([]);
+    const removed: PolicyFile = { ...bound, employees: bound.employees.filter((employee) => employee.subjectId !== "U-1001") };
+    expect(accountChanges(bound, removed)).toEqual([]);
+  });
+});
+
+describe("R10-09：assessConsumers", () => {
+  const status = (consumers: { consumer: string; revision: number; ageSeconds: number }[], revisionAgeSeconds: number | null = 120) => ({
+    revision: 5,
+    revisionAgeSeconds,
+    consumers: consumers.map((consumer) => ({ instance: "host:1", ...consumer })),
+  });
+
+  it("Runtime 与机器人都在线且已是当前版本：ok", () => {
+    const result = assessConsumers(status([
+      { consumer: "runtime", revision: 5, ageSeconds: 3 },
+      { consumer: "im-bot", revision: 5, ageSeconds: 4 },
+    ]));
+    expect(result.level).toBe("ok");
+  });
+
+  it("没有 Runtime 心跳（例如它在 code 模式）：警告", () => {
+    const result = assessConsumers(status([{ consumer: "im-bot", revision: 5, ageSeconds: 3 }]));
+    expect(result.level).toBe("warn");
+    expect(result.lines.join("")).toContain("没有检测到 db 模式的 Runtime");
+  });
+
+  it("心跳过期：按离线处理", () => {
+    expect(assessConsumers(status([{ consumer: "runtime", revision: 5, ageSeconds: 61 }])).level).toBe("warn");
+  });
+
+  it("落后：新版本写入 30 秒后还停在旧版本才警告；刚写入时不警告（反向探针）", () => {
+    const lagging = [{ consumer: "runtime", revision: 4, ageSeconds: 3 }];
+    expect(assessConsumers(status(lagging, 120)).level).toBe("warn");
+    expect(assessConsumers(status(lagging, 5)).lines.join("")).not.toContain("还停在版本");
   });
 });

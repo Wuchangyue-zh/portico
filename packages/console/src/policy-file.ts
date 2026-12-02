@@ -60,6 +60,12 @@ const CAPABILITY_ID = /^[a-z][a-z0-9_.-]{0,127}$/;
 const PLATFORM_USER_ID = /^[A-Za-z0-9._@-]{1,128}$/;
 const INVISIBLE = /[\p{Cc}\p{Cf}]/u;
 
+/**
+ * 不能当组名用的名字（第 10 轮复核 R10-07）：它们在普通对象上会命中原型链，
+ * `__proto__` 作为键赋值还会改写原型、在 JSON 序列化时消失，之后每次保存都会报"引用了不存在的组"。
+ */
+export const RESERVED_GROUP_NAMES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
 export const MAX_EMPLOYEES = 20_000;
 export const MAX_GROUPS_IN_FILE = 1_000;
 
@@ -97,7 +103,7 @@ export function parsePolicyFile(input: unknown): PolicyFile {
     }
     entries.forEach(([name, raw], index) => {
       const where = `groups 第 ${String(index + 1)} 个`;
-      if (!isValidGroupName(name)) {
+      if (!isValidGroupName(name) || RESERVED_GROUP_NAMES.has(name)) {
         problems.push(`${where}：组名不合规`);
         return;
       }
@@ -114,7 +120,7 @@ export function parsePolicyFile(input: unknown): PolicyFile {
       if (!Array.isArray(permissions) || !permissions.every((item) => typeof item === "string" && PERMISSION.test(item))) {
         problems.push(`${where}：permissions 必须是权限点字符串数组`);
       }
-      const scope: Record<string, string[]> = {};
+      const scope = Object.create(null) as Record<string, string[]>;
       const rawScope = raw["scope"] ?? {};
       if (!isRecord(rawScope)) {
         problems.push(`${where}：scope 必须是对象`);
@@ -253,26 +259,27 @@ export function parsePolicyFile(input: unknown): PolicyFile {
 
 /** 规范化后的 JSON（键有序），用于快照与导出。 */
 export function policyFileToJson(policy: PolicyFile): Record<string, unknown> {
-  const groups: Record<string, unknown> = {};
+  // null 原型：组名、维度名、能力 ID 都来自外部，不能让它们碰到原型链
+  const groups = Object.create(null) as Record<string, unknown>;
   for (const name of [...policy.groups.keys()].sort()) {
     const group = policy.groups.get(name);
     if (group === undefined) {
       continue;
     }
-    const scope: Record<string, readonly string[]> = {};
+    const scope = Object.create(null) as Record<string, readonly string[]>;
     for (const dimension of Object.keys(group.scope).sort()) {
       scope[dimension] = group.scope[dimension] ?? [];
     }
     groups[name] = { description: group.description, permissions: group.permissions, scope };
   }
-  const disabled: Record<string, string> = {};
+  const disabled = Object.create(null) as Record<string, string>;
   for (const id of [...policy.disabledCapabilities.keys()].sort()) {
     disabled[id] = policy.disabledCapabilities.get(id) ?? "";
   }
   return {
     groups,
     employees: policy.employees.map((employee) => {
-      const accounts: Record<string, string> = {};
+      const accounts = Object.create(null) as Record<string, string>;
       for (const platform of PLATFORMS) {
         const userId = employee.accounts[platform];
         if (userId !== undefined) {
