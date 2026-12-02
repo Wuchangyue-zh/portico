@@ -106,7 +106,7 @@ maybeDescribe("Postgres 实现（临时 schema）", () => {
       const second = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
 
       expect(second.applied).toEqual([]);
-      expect(second.skipped).toEqual([1, 2, 3, 4]);
+      expect(second.skipped).toEqual([1, 2, 3, 4, 5]);
     });
 
     it("checksum 变了就拒绝执行", async () => {
@@ -255,7 +255,7 @@ describe("16.1 / 16.2 / 16.3：迁移 0003", () => {
     const again = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
 
     expect(again.applied).toEqual([]);
-    expect(again.skipped).toEqual([1, 2, 3, 4]);
+    expect(again.skipped).toEqual([1, 2, 3, 4, 5]);
   });
 
   it("audit_events 多了 reason_code 与 reason_detail，且带 CHECK", async () => {
@@ -463,12 +463,12 @@ describe("16.1 purge_expired 的 GREATEST 规则", () => {
       const rows = await pool.query<{ version: number; name: string }>(
         "SELECT version, name FROM schema_migrations ORDER BY version",
       );
-      expect(rows.rows.map((row) => row.version)).toEqual([1, 2, 3, 4]);
+      expect(rows.rows.map((row) => row.version)).toEqual([1, 2, 3, 4, 5]);
       expect(rows.rows[3]?.name).toBe("purge_strict");
 
       const again = await pool.withClient((client) => migrate(client, { schema: SCHEMA }));
       expect(again.applied).toEqual([]);
-      expect(again.skipped).toEqual([1, 2, 3, 4]);
+      expect(again.skipped).toEqual([1, 2, 3, 4, 5]);
     }, 60_000);
 
     it("M-3 过期的 in_progress 记录不被删除（与 uncertain 一样只能人工处理）", async () => {

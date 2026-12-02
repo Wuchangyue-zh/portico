@@ -1,0 +1,22 @@
+{
+  "name": "@portico/console",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Portico Console：管理界面（第一阶段：审计查看与一次性登录链接，对应 docs/Portico-Console设计-2026-12-02.md）",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@portico/runtime": "workspace:*",
+    "@portico/store-postgres": "workspace:*"
+  }
+}
