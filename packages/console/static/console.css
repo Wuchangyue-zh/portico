@@ -55,3 +55,14 @@ tr.deny td { background: var(--deny); }
 .notice { color: var(--muted); }
 .pager { display: flex; gap: 24px; }
 pre { background: var(--bg-head); padding: 8px; }
+
+nav a { margin-right: 12px; }
+.warn { color: #9a6700; }
+td.warn, .cell-warn { background: #fff8c5; }
+.ok { color: #1a7f37; }
+.changes li { margin: 2px 0; }
+.actions { display: flex; gap: 12px; align-items: center; margin-top: 12px; }
+textarea { font: inherit; width: 100%; min-height: 3em; }
+.form-grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: start; max-width: 720px; }
+.matrix td, .matrix th { text-align: center; }
+.matrix td:first-child, .matrix th:first-child { text-align: left; }

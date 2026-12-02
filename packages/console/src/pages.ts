@@ -15,6 +15,21 @@ export interface Viewer {
   readonly csrfToken: string | null;
 }
 
+/** 只显示当前角色能用的入口。服务端每个请求另外校验角色，导航只是方便。 */
+function navFor(viewer: Viewer): SafeHtml {
+  const has = (role: ConsoleRole): boolean => viewer.roles.includes(role);
+  const links: [string, string, boolean][] = [
+    ["/audit", "审计", has("auditor")],
+    ["/employees", "员工", has("admin")],
+    ["/groups", "组与权限", has("admin")],
+    ["/capabilities", "能力", has("admin") || has("auditor")],
+    ["/simulate", "授权模拟", has("admin")],
+    ["/history", "版本", has("admin")],
+    ["/admin-events", "操作记录", has("auditor")],
+  ];
+  return html`<nav>${links.filter(([, , visible]) => visible).map(([href, label]) => html`<a href="${href}">${label}</a> `)}</nav>`;
+}
+
 export function layout(title: string, viewer: Viewer | null, body: HtmlValue): SafeHtml {
   return html`<!doctype html>
 <html lang="zh-CN">
@@ -31,7 +46,7 @@ export function layout(title: string, viewer: Viewer | null, body: HtmlValue): S
   ${
     viewer === null
       ? ""
-      : html`<nav><a href="/audit">审计</a></nav>
+      : html`${navFor(viewer)}
   <span class="who">${viewer.subjectId}（${viewer.roles.join("、")}）</span>
   ${
     viewer.csrfToken === null

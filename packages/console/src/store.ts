@@ -51,6 +51,15 @@ export interface AdminEventInput {
   readonly detail?: Readonly<Record<string, unknown>>;
 }
 
+export interface AdminEventRow {
+  readonly eventId: string;
+  readonly occurredAt: Date;
+  readonly adminSubjectId: string;
+  readonly action: string;
+  readonly target: string | null;
+  readonly detail: Readonly<Record<string, unknown>>;
+}
+
 export interface AuditRow {
   readonly eventId: string;
   readonly occurredAt: Date;
@@ -163,6 +172,11 @@ export class ConsoleStore {
 
   constructor(pool: StorePool) {
     this.#pool = pool;
+  }
+
+  /** 策略的读写（policy-admin.ts）用同一个连接池。 */
+  get pool(): StorePool {
+    return this.#pool;
   }
 
   // ---- 角色 ----
@@ -317,6 +331,37 @@ export class ConsoleStore {
 
   async recordAdminEvent(input: AdminEventInput, now: Date): Promise<void> {
     await insertAdminEvent(this.#pool, now, input);
+  }
+
+  /** 最近的 Console 操作记录（新的在前）。`action` 给了就只看这一种。 */
+  async listAdminEvents(orgId: string, limit: number, action?: string): Promise<AdminEventRow[]> {
+    const values: unknown[] = [orgId];
+    let where = "org_id = $1";
+    if (action !== undefined) {
+      values.push(action);
+      where += " AND action = $2";
+    }
+    values.push(limit);
+    const result = await this.#pool.query<{
+      event_id: string;
+      occurred_at: Date;
+      admin_subject_id: string;
+      action: string;
+      target: string | null;
+      detail: unknown;
+    }>(
+      `SELECT event_id, occurred_at, admin_subject_id, action, target, detail FROM admin_events
+        WHERE ${where} ORDER BY occurred_at DESC, event_id DESC LIMIT $${String(values.length)}`,
+      values,
+    );
+    return result.rows.map((row) => ({
+      eventId: row.event_id,
+      occurredAt: row.occurred_at,
+      adminSubjectId: row.admin_subject_id,
+      action: row.action,
+      target: row.target,
+      detail: typeof row.detail === "object" && row.detail !== null ? (row.detail as Record<string, unknown>) : {},
+    }));
   }
 
   // ---- 审计查询（只读） ----

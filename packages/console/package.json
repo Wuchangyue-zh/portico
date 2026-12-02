@@ -17,10 +17,11 @@
   },
   "dependencies": {
     "@portico/runtime": "workspace:*",
-    "@portico/store-postgres": "workspace:*"
+    "@portico/store-postgres": "workspace:*",
+    "@portico/contract": "workspace:*",
+    "@portico/mock-legacy": "workspace:*"
   },
   "devDependencies": {
-    "@types/pg": "^8.15.6",
-    "@portico/mock-legacy": "workspace:*"
+    "@types/pg": "^8.15.6"
   }
 }
