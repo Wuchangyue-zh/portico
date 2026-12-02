@@ -84,7 +84,8 @@ export interface DemoAppOptions {
  * 与 Python 的 PorticoMcpApp(gateway_secret=..., org_id=...) 等价，
  * 但所有调用都经 GatewayPort（D-17），因此有超时、有审计。
  */
-export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
+/** 示例的能力目录：两个示例契约，全部按已发布注册。Console 的能力页也用它。 */
+export function buildDemoRegistry(): CapabilityRegistry {
   const registry = new CapabilityRegistry();
   registry.registerAll(
     loadContracts([
@@ -93,6 +94,11 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
     ]),
     { publish: true },
   );
+  return registry;
+}
+
+export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
+  const registry = buildDemoRegistry();
 
   const adapters = new AdapterRegistry();
   adapters.register(new MockErpAdapter());

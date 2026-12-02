@@ -85,6 +85,13 @@ export class CapabilityRegistry {
     }
   }
 
+  /** 全部已注册的契约（含未发布的），按 capability_id、version 排序。Console 的能力目录用。 */
+  all(): CapabilityContract[] {
+    return [...this.#entries.values()]
+      .sort((left, right) => RegistryEntryOrder.compare(left, right))
+      .map((entry) => entry.contract);
+  }
+
   versions(capabilityId: string): CapabilityContract[] {
     return [...this.#entries.values()]
       .filter((entry) => entry.contract.capabilityId === capabilityId)

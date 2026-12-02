@@ -14,5 +14,9 @@ export * from "./server.ts";
 export * from "./config.ts";
 export * from "./policy-file.ts";
 export * from "./policy-admin.ts";
+export * from "./policy-model.ts";
+export * from "./drafts.ts";
+export * from "./admin.ts";
+export * from "./admin-pages.ts";
 
 export const PACKAGE_ID = "@portico/console" as const;

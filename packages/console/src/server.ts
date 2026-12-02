@@ -21,6 +21,9 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import type { CapabilityRegistry } from "@portico/runtime";
+
+import { createAdminRoutes } from "./admin.ts";
 import { CSV_BOM, csvRow } from "./csv.ts";
 import { parseAuditQuery, shanghaiDateTime } from "./filter.ts";
 import type { SafeHtml } from "./html.ts";
@@ -37,7 +40,8 @@ export const SESSION_COOKIE = "__Host-portico_console";
  * 也读不到页面内容，拿不到令牌原文。
  */
 export const CSRF_COOKIE = "__Host-portico_console_csrf";
-export const MAX_FORM_BYTES = 4096;
+/** 表单上限：权限矩阵的勾选框多，给到 64KB。 */
+export const MAX_FORM_BYTES = 64 * 1024;
 
 const STATIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "static");
 const CSS = readFileSync(join(STATIC_DIR, "console.css"), "utf8");
@@ -61,6 +65,10 @@ export interface ConsoleServerOptions {
   readonly log?: (line: string) => void;
   /** 每个 IP 每分钟最多几次登录尝试。 */
   readonly loginAttemptsPerMinute?: number;
+  /**
+   * 能力目录（C3 的能力页、权限矩阵、授权模拟用）。缺省时只提供 C1 的审计页面。
+   */
+  readonly registry?: CapabilityRegistry;
 }
 
 class FormTooLarge extends Error {}
@@ -211,11 +219,11 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
     return { sessionId, session, roles };
   };
 
-  /** 需要某个角色。未登录跳登录页；已登录但没有角色给 403。 */
-  const requireRole = async (
+  /** 需要其中任一角色。未登录跳登录页；已登录但没有角色给 403。 */
+  const requireAnyRole = async (
     request: IncomingMessage,
     response: ServerResponse,
-    role: ConsoleRole,
+    roles: readonly ConsoleRole[],
   ): Promise<{ auth: Authenticated; viewer: Viewer } | null> => {
     const auth = await authenticate(request);
     if (auth === null) {
@@ -223,13 +231,51 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
       return null;
     }
     const viewer = withCsrf(request, { subjectId: auth.session.subjectId, roles: auth.roles, csrfToken: null }, auth.session);
-    if (!auth.roles.includes(role)) {
-      emit({ event: "console.forbidden", role });
-      page(response, 403, messagePage("没有权限", `这个页面需要 ${role} 角色。`, viewer));
+    if (!roles.some((role) => auth.roles.includes(role))) {
+      emit({ event: "console.forbidden", role: roles.join("|") });
+      page(response, 403, messagePage("没有权限", `这个页面需要 ${roles.join(" 或 ")} 角色。`, viewer));
       return null;
     }
     return { auth, viewer };
   };
+
+  const requireRole = (
+    request: IncomingMessage,
+    response: ServerResponse,
+    role: ConsoleRole,
+  ): Promise<{ auth: Authenticated; viewer: Viewer } | null> => requireAnyRole(request, response, [role]);
+
+  /** 读表单并校验会话绑定的 CSRF 令牌。失败时写好 403 并返回 null。 */
+  const readCheckedForm = async (
+    request: IncomingMessage,
+    response: ServerResponse,
+    auth: Authenticated,
+  ): Promise<URLSearchParams | null> => {
+    const form = await readForm(request);
+    const csrf = form.getAll("csrf");
+    const presented = csrf.length === 1 ? (csrf[0] ?? "") : "";
+    if (!isWellFormedToken(presented) || !hashesEqual(hashToken(presented), auth.session.csrfTokenHash)) {
+      emit({ event: "console.csrf_rejected" });
+      page(response, 403, messagePage("请求被拒绝", "会话已失效或请求来源不可信，请刷新页面后重试。"));
+      return null;
+    }
+    return form;
+  };
+
+  const admin =
+    options.registry === undefined
+      ? null
+      : createAdminRoutes({
+          store,
+          registry: options.registry,
+          helpers: {
+            requireAnyRole,
+            readCheckedForm,
+            page,
+            redirect,
+            now,
+          },
+        });
 
   const originAllowed = (request: IncomingMessage): boolean => {
     const origin = request.headers.origin;
@@ -325,7 +371,8 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
       return;
     }
     if (method === "GET" && path === "/") {
-      redirect(response, "/audit");
+      const auth = await authenticate(request);
+      redirect(response, auth !== null && !auth.roles.includes("auditor") && auth.roles.includes("admin") ? "/employees" : "/audit");
       return;
     }
     if (path === "/login") {
@@ -445,6 +492,10 @@ export function createConsoleServer(options: ConsoleServerOptions): Server {
       send(response, 200, body, "text/csv; charset=utf-8", {
         "content-disposition": `attachment; filename="portico-audit-${shanghaiDateTime(now()).slice(0, 10)}.csv"`,
       });
+      return;
+    }
+
+    if (admin !== null && (await admin.handle(request, response, url))) {
       return;
     }
 

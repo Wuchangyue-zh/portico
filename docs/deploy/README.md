@@ -286,6 +286,7 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
    - 通过**内网**反向代理提供 HTTPS，并把 `PORTICO_CONSOLE_PUBLIC_URL` 设成浏览器里实际访问的 `https://` 地址。Console 会按这个地址校验 Host 和 Origin，不一致的请求一律拒绝。
    - **不要和机器人回调共用公网入口。**
 6. 生产环境（`PORTICO_ENV=production`）默认关闭一次性登录链接。确实需要时设 `PORTICO_CONSOLE_ALLOW_LOGIN_LINK=1`，用完再关掉。
+7. 员工、组与权限矩阵、能力停用、授权模拟、版本回滚这几个页面需要 `admin` 角色，并且要先切换到 db 模式（§4.4）。所有改动都要先预览，确认后才写入，Runtime 和机器人会在 10 秒内生效。如果在你编辑期间有别人改过，保存会被拒绝，请重新打开页面再改。
 
 ## 4.4 员工与权限改由数据库管理（`PORTICO_POLICY_SOURCE=db`）
 

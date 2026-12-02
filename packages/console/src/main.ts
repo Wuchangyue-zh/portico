@@ -6,6 +6,7 @@
  */
 import { once } from "node:events";
 
+import { buildDemoRegistry } from "@portico/mock-legacy";
 import { StorePool, preflight, redactConnectionError } from "@portico/store-postgres";
 
 import { ConsoleConfigError, parseConsoleConfig } from "./config.ts";
@@ -44,7 +45,14 @@ async function run(): Promise<number> {
     return 1;
   }
 
-  const server = createConsoleServer({ store: new ConsoleStore(pool), publicUrl: config.publicUrl, log });
+  // 能力目录与 Runtime 用同一份（示例部署里是 mock-legacy 的两个示例契约）。
+  // 真实部署把这里换成加载自己契约目录的函数。
+  const server = createConsoleServer({
+    store: new ConsoleStore(pool),
+    publicUrl: config.publicUrl,
+    registry: buildDemoRegistry(),
+    log,
+  });
   server.listen(config.port, config.host);
   await once(server, "listening");
   log(
