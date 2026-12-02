@@ -25,7 +25,22 @@ export interface ToolOutcome {
   /** Portico 返回的原始文本（JSON）。 */
   readonly text: string;
   readonly errorCode?: string;
+  /**
+   * 成功结果的数据密级（Portico 的 data_classification）。读不到或不认识时为 "restricted"：
+   * 宁可少给模型看，也不能把受限数据送进模型上下文（第 10 轮复核 R10-02）。
+   */
+  readonly classification?: DataClassification;
 }
+
+export const DATA_CLASSIFICATIONS = ["public", "internal", "confidential", "restricted"] as const;
+export type DataClassification = (typeof DATA_CLASSIFICATIONS)[number];
+
+/** 能进大模型上下文的密级。restricted 不在里面。 */
+export const MODEL_VISIBLE_CLASSIFICATIONS: ReadonlySet<DataClassification> = new Set([
+  "public",
+  "internal",
+  "confidential",
+]);
 
 export interface PorticoSession {
   listTools(): Promise<PorticoTool[]>;
@@ -56,7 +71,12 @@ export function parseToolOutcome(text: string): ToolOutcome {
     payload = null;
   }
   if (payload?.["status"] === "succeeded") {
-    return { status: "succeeded", text };
+    const raw = payload["data_classification"];
+    const classification: DataClassification =
+      typeof raw === "string" && (DATA_CLASSIFICATIONS as readonly string[]).includes(raw)
+        ? (raw as DataClassification)
+        : "restricted";
+    return { status: "succeeded", text, classification };
   }
   const code = asRecord(payload?.["error"])?.["code"];
   return typeof code === "string" ? { status: "failed", text, errorCode: code } : { status: "failed", text };

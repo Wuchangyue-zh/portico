@@ -166,8 +166,12 @@ export class PorticoMcpApp {
 
   // ---- 能力发现 ----
 
+  /**
+   * 走网关的 discover，不直接问注册中心：网关会再套一层停用名单（员工停用、能力临时停用），
+   * 列表与实际能否调用保持一致（第 10 轮复核 R10-03）。
+   */
   listCapabilities(actor: Actor): CapabilitySummary[] {
-    return this.registry.discover(actor);
+    return this.gateway.discover(actor);
   }
 
   // ---- 工具 ----
@@ -325,6 +329,13 @@ interface ToolResponse {
    * 一条"（§15 第 3 条 / S-9）。
    */
   readonly trace_id?: string;
+  /**
+   * 本次结果的数据密级（契约的 data_classification）。只在成功时给。
+   *
+   * 调用方据此决定结果能不能进大模型上下文：restricted 不能（第 10 轮复核 R10-02）。
+   * 调用方读不到或不认识这个值时必须按 restricted 处理。
+   */
+  readonly data_classification?: string;
 }
 
 /** 结构化日志的输出口。与 http.ts 的 Logger 同形，避免循环引用所以在这里重声明。 */
@@ -405,10 +416,13 @@ async function runTool(
     }
     const { params, idempotencyKey } = resolveInvocation(contract, args);
     const result = await app.call(actor, capabilityId, params, { idempotencyKey });
+    // 按实际执行的版本取密级；取不到就报 restricted（宁可让调用方少看，也不多给模型）
+    const executed = app.registry.get(capabilityId, result.version);
     const payload: ToolResponse = {
       status: "succeeded",
       result: result.result,
       trace_id: result.traceId,
+      data_classification: executed?.dataClassification ?? "restricted",
     };
     return { content: toText(payload) };
   } catch (error) {

@@ -6,15 +6,21 @@
 -- 用法（用超级用户执行一次）：
 --   psql "$PORTICO_DATABASE_URL" -v schema=portico -f packages/store-postgres/sql/roles.sql
 --
--- 三个角色：
---   portico_owner  拥有 schema，执行迁移。只在 pnpm db:migrate 时使用
---   portico_app    运行时连接用：审计只能 INSERT/SELECT，幂等记录可读写，无 DDL
---   portico_maint  运维用：执行 purge_expired(integer)，以及 db:uncertain resolve（改幂等记录 + 写审计），无 DDL
+-- 四个角色：
+--   portico_owner    拥有 schema，执行迁移。只在 pnpm db:migrate 时使用
+--   portico_app      Runtime 与 im-bot 用：审计只能 INSERT/SELECT，幂等记录可读写，策略表只读，无 DDL
+--   portico_maint    运维用：purge_expired(integer)、db:uncertain resolve、Console 角色的授予与撤销
+--                    （pnpm console:grant / revoke / roles），无 DDL
+--   portico_console  Console（pnpm console:serve 与 console:import / export / subject / capability /
+--                    login-link）用：审计只读，策略表可写，Console 角色只读，操作记录只能追加
+--
+-- **顺序**：先 pnpm db:migrate（建表），再执行本脚本（建角色并授权）。
+-- 之后新增的迁移会在角色已存在时自行授权（见各迁移文件末尾），不必重跑本脚本。
 
 \set ON_ERROR_STOP on
 
 -- 密码用 \prompt 或 psql 变量传入，不要写进这个文件
---   psql -v app_password=... -v maint_password=...
+--   psql -v app_password=... -v maint_password=... -v console_password=...
 \if :{?app_password}
 \else
   \echo '需要 -v app_password=... （以及 -v maint_password=...）'
@@ -24,9 +30,10 @@
 CREATE ROLE portico_owner LOGIN;
 CREATE ROLE portico_app   LOGIN PASSWORD :'app_password';
 CREATE ROLE portico_maint LOGIN PASSWORD :'maint_password';
+CREATE ROLE portico_console LOGIN PASSWORD :'console_password';
 
 GRANT USAGE, CREATE ON SCHEMA :"schema" TO portico_owner;
-GRANT USAGE ON SCHEMA :"schema" TO portico_app, portico_maint;
+GRANT USAGE ON SCHEMA :"schema" TO portico_app, portico_maint, portico_console;
 
 -- 运行时：审计只能追加与读取
 GRANT SELECT, INSERT ON :"schema".audit_events TO portico_app;
@@ -55,3 +62,31 @@ GRANT SELECT (reason_code, reason_detail) ON :"schema".audit_events TO portico_a
 
 -- 迁移执行器需要读写迁移记录（由 portico_owner 执行）
 GRANT SELECT, INSERT ON :"schema".schema_migrations TO portico_owner;
+
+-- 启动期检查（preflight）要读迁移版本：三个运行角色都只读
+GRANT SELECT ON :"schema".schema_migrations TO portico_app, portico_maint, portico_console;
+
+-- ---- 0006：策略表（Console 设计 §5）----
+-- Runtime 与 im-bot 只读策略
+GRANT SELECT ON :"schema".subjects, :"schema".subject_accounts, :"schema".policy_groups,
+  :"schema".group_members, :"schema".group_permissions, :"schema".group_scopes,
+  :"schema".capability_overrides, :"schema".policy_revisions TO portico_app;
+-- Console 写策略。改动由触发器（以调用者身份执行）把 policy_revisions 加 1，所以 Console 也要能写它
+GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".subjects, :"schema".subject_accounts,
+  :"schema".policy_groups, :"schema".group_members, :"schema".group_permissions,
+  :"schema".group_scopes, :"schema".capability_overrides, :"schema".policy_revisions TO portico_console;
+-- 快照只能追加（触发器另外挡 UPDATE / DELETE）
+GRANT SELECT, INSERT ON :"schema".policy_snapshots TO portico_console;
+
+-- ---- 0005：Console 自身（Console 设计 §3 / §6）----
+GRANT SELECT ON :"schema".audit_events TO portico_console;
+-- Console 角色：Console 进程只能读，授予与撤销只能用 portico_maint 在服务器上执行
+GRANT SELECT ON :"schema".console_roles TO portico_console;
+GRANT SELECT, INSERT, DELETE ON :"schema".console_roles TO portico_maint;
+GRANT SELECT, INSERT, UPDATE, DELETE ON :"schema".console_login_tokens, :"schema".console_sessions TO portico_console;
+-- 撤销角色时要删掉此人的会话；maint 也能生成登录链接
+GRANT SELECT, DELETE ON :"schema".console_sessions TO portico_maint;
+GRANT SELECT, INSERT, DELETE ON :"schema".console_login_tokens TO portico_maint;
+-- 操作记录只能追加
+GRANT SELECT, INSERT ON :"schema".admin_events TO portico_console;
+GRANT INSERT ON :"schema".admin_events TO portico_maint;

@@ -89,7 +89,9 @@
 | 能力契约规范 `specs/capability.schema.json` | ✅ 已落地，含 2 个示例能力、22 条负向校验（含出参结构完整性与 `code_mode` 约束） |
 | 鉴权链原型（**mock 实现**） | ✅ P01/P02/P04/P05/P06 在 mock 内通过；支持签名翻页游标。原 Python 参考实现（97 项测试）已冻结在附注 tag `poc-python-final` 上，工作区里的 `poc/` 已删除；同一批 97 项测试已逐一移植为 TypeScript 版并通过 |
 | 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 完成第 0–6 步：契约、身份/策略/注册中心/网关、mock 适配器与翻页游标、MCP 服务与 Obot 归属头；**97 项测试逐一移植并通过**，`pnpm smoke:mcp` 用真实 MCP 客户端走通完整链路，GitHub Actions 在 Node 24/26 上全绿；`poc/` 已删除，参考实现保留在附注 tag `poc-python-final` |
-| Connect / Console / 身份透传接口 | ❌ 未开始 |
+| Console 管理界面 | ✅ C1–C3 已实施（审计查看、员工与权限入库、管理页面），C4 企业微信扫码登录待对外域名；见 [Console 设计](docs/Portico-Console设计-2026-12-02.md) |
+| 企业微信机器人（`@portico/im-bot`） | ✅ 代码完成，只在模拟平台上测过；真实回调待联调；见 [认证设计](docs/Portico-认证设计-2026-12-01.md) §10–§11 |
+| Connect / 身份透传接口 | ❌ 未开始 |
 | 自家系统验证 | ❌ 未开始（M0） |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |
 | 生产代码 | ❌ 无 |

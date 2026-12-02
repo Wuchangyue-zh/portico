@@ -17,6 +17,7 @@ import { AssertionSignerError } from "./assertion-signer.ts";
 import type { DirectoryEntry } from "./directory.ts";
 import type { ChatMessage, ChatModel, ToolCall, ToolDefinition } from "./llm.ts";
 import { LlmError } from "./llm.ts";
+import { MODEL_VISIBLE_CLASSIFICATIONS } from "./portico-client.ts";
 import type { PorticoConnector, PorticoSession, PorticoTool, ToolOutcome } from "./portico-client.ts";
 
 export const MAX_TOOL_CALLS_PER_TURN = 5;
@@ -41,11 +42,33 @@ export interface PendingWrite {
   readonly summary: string;
 }
 
-export type TurnResult =
+/**
+ * 没有交给大模型的工具结果（restricted 数据，第 10 轮复核 R10-02）。
+ * 由机器人原样发给员工，不经过模型。
+ */
+export interface WithheldResult {
+  readonly toolName: string;
+  /** Portico 返回的原始文本（JSON）。 */
+  readonly text: string;
+}
+
+/** 模型在 restricted 结果的位置看到的内容。 */
+export const WITHHELD_TOOL_CONTENT = JSON.stringify({
+  status: "succeeded",
+  withheld: true,
+  message:
+    "这次结果属于受限数据，已由系统直接发给员工，你看不到内容。不要猜测或编造结果，只需告诉员工结果已经单独发送。",
+});
+
+export type TurnResult = (
   | { readonly kind: "answer"; readonly text: string; readonly toolCalls: number }
   | { readonly kind: "confirm"; readonly pending: PendingWrite; readonly text: string; readonly toolCalls: number }
   | { readonly kind: "limit"; readonly reason: "too_many_calls" | "timeout"; readonly text: string; readonly toolCalls: number }
-  | { readonly kind: "failed"; readonly reason: string; readonly text: string; readonly toolCalls: number };
+  | { readonly kind: "failed"; readonly reason: string; readonly text: string; readonly toolCalls: number }
+) & {
+  /** 这一轮里没交给模型、需要直接发给员工的结果。没有时不出现。 */
+  readonly withheld?: readonly WithheldResult[];
+};
 
 export interface AgentOptions {
   readonly signer: AssertionSigner;
@@ -133,7 +156,9 @@ function toolError(call: ToolCall, message: string): ChatMessage {
 function summarize(tool: PorticoTool, args: Readonly<Record<string, unknown>>): string {
   const lines = Object.keys(args)
     .sort()
-    .map((key) => `- ${key}：${clip(JSON.stringify(args[key]), 200)}`);
+    // 不截断：员工确认的必须就是将要执行的完整参数（第 10 轮复核 R10-01）。
+    // 放不进一条消息时由机器人拒绝发起确认，而不是截断后继续。
+    .map((key) => `- ${key}：${JSON.stringify(args[key])}`);
   return [
     "这一步会修改数据，需要你确认后才执行：",
     `操作：${tool.name}（${clip(tool.description, 60)}）`,
@@ -175,6 +200,12 @@ export class Agent {
   }
 
   async runTurn(caller: Caller, question: string): Promise<TurnResult> {
+    const withheld: WithheldResult[] = [];
+    const result = await this.#turn(caller, question, withheld);
+    return withheld.length === 0 ? result : { ...result, withheld };
+  }
+
+  async #turn(caller: Caller, question: string, withheld: WithheldResult[]): Promise<TurnResult> {
     const text = question.trim();
     if (text === "") {
       return { kind: "failed", reason: "empty", text: "请告诉我要办理的事情。", toolCalls: 0 };
@@ -249,16 +280,24 @@ export class Agent {
           }
 
           const outcome = await session.callTool(tool.name, args, { signal: deadline });
+          // 成功结果按密级决定能不能给模型看；失败结果只有错误码与说明，不含业务数据
+          const visible =
+            outcome.status !== "succeeded" ||
+            MODEL_VISIBLE_CLASSIFICATIONS.has(outcome.classification ?? "restricted");
+          if (!visible) {
+            withheld.push({ toolName: tool.name, text: outcome.text });
+          }
           this.#emit({
             event: "tool.call",
             tool: tool.name,
             status: outcome.status,
             error_code: outcome.errorCode ?? null,
+            withheld: !visible,
           });
           messages.push({
             role: "tool",
             toolCallId: call.id,
-            content: clip(outcome.text, MAX_TOOL_RESULT_CHARS),
+            content: visible ? clip(outcome.text, MAX_TOOL_RESULT_CHARS) : WITHHELD_TOOL_CONTENT,
           });
         }
       }

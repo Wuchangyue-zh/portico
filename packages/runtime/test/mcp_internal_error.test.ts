@@ -32,8 +32,9 @@ const UPSTREAM_SECRET = "C-1001-上游机密-不要进日志";
 
 /** 抛非 PorticoError 的网关：模拟适配器/驱动层面的意外错误。 */
 class ExplodingGateway implements GatewayPort {
-  discover(): ReturnType<ReturnType<typeof makeRegistry>["discover"]> {
-    return [];
+  // 不带停用名单的网关：发现结果与注册中心一致（listCapabilities 走网关，见 R10-03）
+  discover(actor: Parameters<GatewayPort["discover"]>[0]): ReturnType<GatewayPort["discover"]> {
+    return makeRegistry().discover(actor);
   }
 
   invoke(): Promise<InvocationResult> {
