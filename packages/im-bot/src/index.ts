@@ -19,3 +19,4 @@ export * from "./confirmations.ts";
 export * from "./bot.ts";
 export * from "./http.ts";
 export * from "./config.ts";
+export * from "./terminal.ts";

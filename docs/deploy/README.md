@@ -332,3 +332,54 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 - **obot 模式 + db 模式**：obot 模式下调用人的工号取自 Obot 的用户 ID（`x-obot-user-id`），所以 `subjects` 里的工号要填 Obot 用户 ID，否则所有调用都会因"未登记"被拒绝。
 - **员工绑定的平台账号不能在 Console 页面上修改**：页面上改成另一个人的 userid，那个人就能以这名员工的身份使用机器人。新增员工时可以填账号；已有员工要改绑或解绑，只能在服务器上执行 `pnpm console:account <工号> wecom <userid>`（userid 写 `-` 表示解绑），操作会写进 `policy.account_update`。回滚到旧快照会恢复当时的账号，回滚预览里会列出这些变化。
 - **机器人连接 Portico 必须用 https**（本机 `127.0.0.1` / `localhost` 除外）：调用人断言在有效期内可以重放，不能明文传输。确实在隔离内网里要用 http 时，设置 `PORTICO_BOT_ALLOW_INSECURE_PORTICO_URL=1`。
+
+## 4.6 不接企业微信，在终端里直接测试（`pnpm chat`）
+
+除了企业微信那一层（回调加解密、主动发消息、卡片），链路和机器人完全相同：签断言 → Portico（真实的权限、停用名单、审计）→ 大模型（**真实调用**）。用的是 mock 订单和客户数据。只用于开发和测试，`PORTICO_ENV=production` 时拒绝启动。
+
+**一次性准备**
+
+1. 生成签名密钥：`pnpm bot:keygen`。私钥写进 `.env` 的 `PORTICO_BOT_SIGNING_KEY`，公钥写进 `PORTICO_ASSERTION_PUBLIC_KEYS`，都不打印。
+2. 在 `.env` 里加上这三行（值可以照抄）：
+
+   ```
+   PORTICO_AUTH_MODE=assertion
+   PORTICO_ASSERTION_ISSUER=https://bot.portico.local
+   PORTICO_ASSERTION_AUDIENCE=portico
+   ```
+
+3. `.env` 里已有 `PORTICO_LLM_BASE_URL` / `PORTICO_LLM_MODEL` / `PORTICO_LLM_API_KEY` 即可，不需要任何 `PORTICO_WECOM_*`。
+
+**两种身份来源，任选其一**
+
+- **code 模式（最简单）**：不用导入，身份和组在命令里给。组决定能做什么，示例组见 `buildGroupPolicies()`：`portico-sales-south`（华南）、`portico-sales-north`（华北）、`portico-readonly`（只读）。
+- **db 模式（能测停用、Console）**：先 `pnpm console:import examples/mock-legacy/policy.demo.json --apply` 导入示例员工（U-1001 华南、U-1002 华北、U-1003 只读），再在 `.env` 里加 `PORTICO_POLICY_SOURCE=db`。组以库为准，命令里只写工号。
+
+**运行**
+
+- 终端一：`pnpm mcp:serve`。日志里应看到"审计与幂等落点：PostgreSQL"，db 模式下还有"策略来源：数据库"。
+- 终端二：
+  - code 模式：`pnpm chat U-1001 portico-sales-south`
+  - db 模式：`pnpm chat U-1001`
+
+然后像员工一样提问。命令：`/as <工号> [组]` 换人，`/tools` 看工具，`/verbose` 看每次工具调用与 token 用量，`/quit` 退出。每个问题单独一轮，不带上一轮的对话历史，与机器人一样。
+
+**建议的测试**
+
+| 输入 | 预期 |
+|---|---|
+| `查一下 11 月 1 日到 22 日华南的订单` | 返回华南的订单 |
+| `查一下 11 月华北的订单`（仍是 U-1001） | 被拒，模型说明没有华北的权限 |
+| `/as U-1002 portico-sales-north`，再查华北 | 返回华北的订单 |
+| `给客户 C-1001 加一条备注：下周回访，版本号 3` | 先打印完整内容和校验码，输入"确认"才执行；直接回车就取消 |
+| 同一句再来一次并确认 | 失败，提示客户记录已被修改（版本号变了），不会重复写入 |
+| `/as U-1003 portico-readonly`，再让它写备注 | 被拒，只读身份看不到写工具 |
+| db 模式：另开终端 `pnpm console:subject U-1001 disable`，10 秒后再提问 | 被拒（员工已停用）；`enable` 后恢复 |
+
+所有调用都写进审计，可以用 Console（§4.3）或者直接查 `audit_events` 核对。断言里的 `src_platform` 记为 `cli`，`src_userid` 记为当前的操作系统用户名，不会冒充企业微信。
+
+**常见问题**
+
+- "连不上 Portico"：终端一的 `pnpm mcp:serve` 没在运行。
+- 401：`PORTICO_AUTH_MODE` 不是 `assertion`，或者 ISSUER / AUDIENCE 两边不一致。两边读的是同一个 `.env`，改完要重启 `mcp:serve`。
+- 模型没调用工具、直接回答：多半是问题没说清日期范围或区域，换个说法；`/verbose` 能看到模型实际选了什么工具、传了什么参数。

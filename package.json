@@ -34,7 +34,9 @@
     "console:export": "node --env-file-if-exists=.env packages/console/src/cli.ts export",
     "console:subject": "node --env-file-if-exists=.env packages/console/src/cli.ts subject",
     "console:capability": "node --env-file-if-exists=.env packages/console/src/cli.ts capability",
-    "console:account": "node --env-file-if-exists=.env packages/console/src/cli.ts account"
+    "console:account": "node --env-file-if-exists=.env packages/console/src/cli.ts account",
+    "chat": "node --env-file-if-exists=.env scripts/chat.ts",
+    "audit:tail": "node --env-file-if-exists=.env scripts/audit-tail.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

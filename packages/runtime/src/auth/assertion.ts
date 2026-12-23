@@ -50,8 +50,13 @@ export const ASSERTION_CLOCK_TOLERANCE_SECONDS = 60;
 /** 公钥最多几把：轮换时新旧并存，十把足够。 */
 export const MAX_ASSERTION_KEYS = 10;
 
-/** 断言里 `src_platform` 的取值：原始账号来自哪个 IM 平台。 */
-export const SOURCE_PLATFORMS = ["dingtalk", "wecom"] as const;
+/**
+ * 断言里 `src_platform` 的取值：原始账号来自哪里。
+ *
+ * `cli` 是本地终端对话（`pnpm chat`，只用于开发和测试）：如实标出"这次是在终端里以某员工身份发起的"，
+ * 不冒充企业微信或钉钉。`src_userid` 此时是终端的操作系统用户名。
+ */
+export const SOURCE_PLATFORMS = ["cli", "dingtalk", "wecom"] as const;
 
 export interface AssertionPublicKey {
   readonly kty: "EC" | "OKP";
