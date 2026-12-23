@@ -121,9 +121,26 @@ describe("机器人与 Runtime 共用 db 策略", () => {
     source.replace(policy("disabled"));
 
     expect(await new PolicyDirectory(source).lookup("wecom", "zhangsan")).toBeNull();
-    const caller: Caller = { platform: "wecom", platformUserId: "zhangsan", entry: stale ?? { subjectId: "", groups: [] } };
-    await new Agent({ signer, connector, model: new OneCallModel() }).runTurn(caller, "查订单");
 
+    // 拿旧目录结果签断言，直接连 Portico（模拟刷新周期内的竞态）
+    const entry = stale ?? { subjectId: "", groups: [] };
+    const assertion = await signer.sign({
+      subjectId: entry.subjectId,
+      groups: entry.groups,
+      srcPlatform: "wecom",
+      srcUserId: "zhangsan",
+    });
+    const session = await connector.open(assertion);
+    try {
+      // 第一道：工具列表里已经没有业务工具（tools/list 按调用人过滤）
+      const names = (await session.listTools()).map((tool) => tool.name);
+      expect(names).toEqual(["list_capabilities"]);
+      // 第二道：就算直接调用，网关也拒绝，并记审计 SUBJECT_DISABLED
+      const outcome = await session.callTool("erp_order_search", NOV);
+      expect(outcome).toMatchObject({ status: "failed", errorCode: "FORBIDDEN" });
+    } finally {
+      await session.close();
+    }
     const last = (await gateway.auditor.list()).at(-1);
     expect(last).toMatchObject({ actorId: "U-1001", reasonCode: "SUBJECT_DISABLED", decision: "deny" });
   });

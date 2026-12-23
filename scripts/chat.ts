@@ -33,7 +33,6 @@ import {
   OpenAiCompatibleChatModel,
   WITHHELD_PREFIX,
   confirmationCode,
-  confirmationText,
   describeOutcome,
   parseTerminalConfig,
   resolveTerminalCaller,
@@ -313,7 +312,8 @@ async function run(): Promise<number> {
         console.log("✗ 参数里有超出安全范围的数字，没法生成校验码，不发起确认。");
         continue;
       }
-      console.log(`\n${confirmationText(result.pending, code)}`);
+      // 不用 confirmationText：那段文字是给企业微信员工的，会说"点下面卡片上的确认执行"
+      console.log(`\n${result.pending.summary}\n校验码：${code}`);
       const answer = (await ask(`输入"确认"执行（校验码 ${code}），其他任何输入取消 > `)) ?? "";
       if (answer !== "确认") {
         console.log("已取消，没有修改任何数据。");

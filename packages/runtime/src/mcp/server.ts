@@ -244,6 +244,23 @@ export class PorticoMcpApp {
     return listed;
   }
 
+  /**
+   * 给某个调用人的 tools/list：只列他能用的能力（走网关的 discover，带停用名单），控制工具总是列出。
+   *
+   * 2026-12-23 终端实测发现：只读员工也能看到写工具，模型选了它，员工确认之后才被拒绝。
+   * 这是体验问题，不是安全边界——调用时网关照样鉴权；这里只是不给模型看用不了的工具。
+   */
+  listToolsFor(actor: Actor): { name: string; description: string; inputSchema: Record<string, unknown> }[] {
+    const visible = new Set(this.gateway.discover(actor).map((summary) => summary.capability_id));
+    return this.listTools().filter((tool) => {
+      if (tool.name === CONTROL_TOOL_LIST_CAPABILITIES) {
+        return true;
+      }
+      const binding = this.toolFor(tool.name);
+      return binding !== undefined && visible.has(binding.capabilityId);
+    });
+  }
+
   // ---- 调用 ----
 
   /**
@@ -472,7 +489,24 @@ export function buildMcpServer(app: PorticoMcpApp, options: McpServerToolsOption
   );
   /* eslint-enable @typescript-eslint/no-deprecated */
 
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: app.listTools() }));
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
+    // 经 HTTP 的请求一定带头（HTTP 层先认证过，D-33）：按调用人过滤。
+    // 没有 HTTP 上下文只发生在进程内传输（测试用的 InMemoryTransport），这时列出全部，与原来一致。
+    const headers = (extra as RequestExtraLike).requestInfo?.headers;
+    if (headers === undefined || Object.keys(headers).length === 0) {
+      return { tools: app.listTools() };
+    }
+    try {
+      const actor = await app.authenticate(headers);
+      return { tools: app.listToolsFor(actor) };
+    } catch (error) {
+      // 认证失败：只给控制工具（调用它会拿到结构化的 UNAUTHORIZED），不给业务工具的 schema
+      if (!(error instanceof PorticoError)) {
+        logInternalError(logger, { trace, toolName: "tools/list" }, error);
+      }
+      return { tools: app.listTools().filter((tool) => tool.name === CONTROL_TOOL_LIST_CAPABILITIES) };
+    }
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const args = request.params.arguments ?? {};

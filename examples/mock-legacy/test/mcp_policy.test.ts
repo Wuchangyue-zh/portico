@@ -17,10 +17,12 @@ import { buildGroupPolicies, createDemoApp } from "../src/index.ts";
 
 const ACTIVE_TOKEN = "dev-token-active-000001";
 const DISABLED_TOKEN = "dev-token-disabled-00002";
+const READONLY_TOKEN = "dev-token-readonly-00003";
 const TOKENS = parseDevTokens(
   JSON.stringify({
     [ACTIVE_TOKEN]: { sub: "U-1001", groups: ["portico-sales-south"] },
     [DISABLED_TOKEN]: { sub: "U-1002", groups: ["portico-sales-south"] },
+    [READONLY_TOKEN]: { sub: "U-1003", groups: ["portico-readonly"] },
   }),
 );
 const NOV = { start_date: "2026-11-01", end_date: "2026-11-22" };
@@ -34,11 +36,13 @@ function policySet(disabledCapabilities: ReadonlyMap<string, string> = new Map()
     subjects: new Map([
       ["U-1001", { displayName: "华南销售", status: "active" as const }],
       ["U-1002", { displayName: "已停用", status: "disabled" as const }],
+      ["U-1003", { displayName: "只读", status: "active" as const }],
     ]),
     accounts: new Map(),
     memberships: new Map([
       ["U-1001", new Set(["portico-sales-south"])],
       ["U-1002", new Set(["portico-sales-south"])],
+      ["U-1003", new Set(["portico-readonly"])],
     ]),
     disabledCapabilities,
   };
@@ -73,6 +77,19 @@ async function callAs(url: string, token: string, name: string, args: Record<str
     const result = await client.callTool({ name, arguments: args });
     const content = (result as { content?: { text?: string }[] }).content;
     return JSON.parse(content?.[0]?.text ?? "{}") as Record<string, unknown>;
+  } finally {
+    await client.close();
+  }
+}
+
+async function toolNamesAs(url: string, token: string): Promise<string[]> {
+  const client = new Client({ name: "policy-mcp-test", version: "0.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(url), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+  });
+  await client.connect(transport);
+  try {
+    return (await client.listTools()).tools.map((tool) => tool.name).sort();
   } finally {
     await client.close();
   }
@@ -117,5 +134,23 @@ describe("R10-02：成功结果带 data_classification", () => {
     const denied = await callAs(url, ACTIVE_TOKEN, "erp_order_search", { ...NOV, region: "north-china" });
     expect(denied["status"]).toBe("failed");
     expect(Object.hasOwn(denied, "data_classification")).toBe(false);
+  });
+});
+
+describe("tools/list 按调用人过滤（2026-12-23 终端实测发现）", () => {
+  it("华南销售：读写工具都在", async () => {
+    const url = await serve(policySet());
+    expect(await toolNamesAs(url, ACTIVE_TOKEN)).toEqual(["crm_customer_update_note", "erp_order_search", "list_capabilities"]);
+  });
+
+  it("只读员工：看不到写工具（反向探针：读工具还在）", async () => {
+    const url = await serve(policySet());
+    expect(await toolNamesAs(url, READONLY_TOKEN)).toEqual(["erp_order_search", "list_capabilities"]);
+  });
+
+  it("停用的员工：只剩控制工具；停用的能力：对所有人都不列出", async () => {
+    expect(await toolNamesAs(await serve(policySet()), DISABLED_TOKEN)).toEqual(["list_capabilities"]);
+    const url = await serve(policySet(new Map([["crm.customer.update_note", "维护"]])));
+    expect(await toolNamesAs(url, ACTIVE_TOKEN)).toEqual(["erp_order_search", "list_capabilities"]);
   });
 });
