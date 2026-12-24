@@ -1,0 +1,186 @@
+{
+  "capability_id": "kf.hospital.search",
+  "version": "1.0.0",
+  "system_id": "kf",
+  "business_domain": "sales.hospital",
+  "display_name": "查询医院",
+  "description": "查询当前员工在客服平台里有权查看的医院：业务员看自己负责的医院，客服看本省医院，管理员看全部。可按医院名称（包含匹配）、省份、医院等级筛选。返回医院编号、名称、所在地、类型与等级，不含电话等联系方式。看哪些医院完全由客服平台按员工身份决定，参数里写别人的工号或别的省份不会扩大范围。结果最多返回 limit 条；truncated 为 true 表示还有更多，应让员工缩小条件（例如加上省份或等级），不要反复调用。",
+  "input_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 50,
+        "description": "医院名称包含的文字，按字面匹配（不是正则）。例如 人民医院。"
+      },
+      "province_name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 20,
+        "description": "省份名称，精确匹配，例如 广东省。"
+      },
+      "hospital_level": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 20,
+        "description": "医院等级，精确匹配，取值与客服平台一致，例如 三级甲等。"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "description": "最多返回多少家，默认 20。"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "rows": {
+        "type": "array",
+        "description": "医院列表，已按员工在客服平台的数据范围过滤，按医院编号降序。",
+        "items": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "医院编号（客服平台/SAP 客户编号）。"
+            },
+            "name": {
+              "type": "string",
+              "description": "医院名称。"
+            },
+            "province_name": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "省份名称。"
+            },
+            "city": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "城市。"
+            },
+            "county": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "区县。"
+            },
+            "type": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "医院类型，例如 公立医院、民营医院。"
+            },
+            "hospital_level": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "医院等级。"
+            },
+            "sk_level": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "肾科等级。"
+            },
+            "gk_level": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "肝科等级。"
+            },
+            "address": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "街道地址。"
+            }
+          }
+        }
+      },
+      "total": {
+        "type": "integer",
+        "description": "符合条件的医院总数（不是本次返回的条数）。"
+      },
+      "truncated": {
+        "type": "boolean",
+        "description": "为 true 表示还有更多医院没有返回，应缩小条件。"
+      }
+    }
+  },
+  "permission": {
+    "platform_permission": "kf.hospital.read",
+    "requires_data_scope": false
+  },
+  "risk_level": "read_only",
+  "side_effect": "none",
+  "adapter_ref": "adapter://kf/portico-v1",
+  "timeout_ms": 8000,
+  "data_classification": "internal",
+  "owner": {
+    "team": "客服平台",
+    "contact": "待定",
+    "business_reviewed_at": "2026-12-24"
+  },
+  "actor_propagation": {
+    "mode": "oauth_delegated",
+    "bypass_protection": "Portico 为每次调用签一个 60 秒内有效、只能用于本能力、只能用一次的委托令牌（ES256，aud=platform_management_api），客服平台的 /portico/v1 接口只认这个令牌、不认客服平台原有的会话凭据，按令牌里的工号在客服平台自己的用户表和数据范围规则下执行。"
+  },
+  "data_scope": {
+    "enforced_by": "source_system",
+    "dimensions": [
+      "hospital"
+    ],
+    "fail_closed": true
+  },
+  "audit_policy": {
+    "level": "summary",
+    "record_status": false,
+    "retention_days": 180
+  },
+  "rate_limit": {
+    "requests_per_minute": 60,
+    "max_rows_per_call": 50
+  },
+  "code_mode": {
+    "exposed": true,
+    "max_calls_per_execution": 5,
+    "result_visibility": "model_visible"
+  },
+  "examples": [
+    {
+      "name": "业务员查自己负责的三甲医院",
+      "input": {
+        "hospital_level": "三级甲等"
+      }
+    },
+    {
+      "name": "按名称查",
+      "input": {
+        "name": "人民医院",
+        "limit": 10
+      }
+    },
+    {
+      "name": "反例：limit 超过 50",
+      "input": {
+        "limit": 200
+      },
+      "expected_error": "VALIDATION_ERROR"
+    }
+  ],
+  "status": "draft"
+}

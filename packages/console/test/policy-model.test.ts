@@ -7,12 +7,14 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { buildDemoRegistry, createDemoApp } from "@portico/mock-legacy";
+import { CapabilityContract } from "@portico/contract";
 import { LocalGateway, StaticPolicySource } from "@portico/runtime";
 
 import {
   DRAFT_TTL_MS,
   DraftStore,
   diffPolicy,
+  dimensionsOf,
   groupWarnings,
   latestContracts,
   parsePolicyFile,
@@ -245,5 +247,22 @@ describe("R10-09：assessConsumers", () => {
     const lagging = [{ consumer: "runtime", revision: 4, ageSeconds: 3 }];
     expect(assessConsumers(status(lagging, 120)).level).toBe("warn");
     expect(assessConsumers(status(lagging, 5)).lines.join("")).not.toContain("还停在版本");
+  });
+});
+
+describe("dimensionsOf", () => {
+  it("只列 requires_data_scope=true 的契约声明的维度：范围由源系统决定的能力不进组表单", () => {
+    const contracts = latestContracts(buildDemoRegistry());
+    expect(dimensionsOf(contracts)).toEqual(["customer_owner", "region"]);
+    const raw = JSON.parse(
+      readFileSync(join(import.meta.dirname, "..", "..", "..", "specs", "examples", "crm.customer.update_note.json"), "utf8"),
+    ) as Record<string, Record<string, unknown>>;
+    const sourceDecided = new CapabilityContract({
+      ...raw,
+      capability_id: "kf.hospital.lookup",
+      permission: { ...raw["permission"], requires_data_scope: false },
+      data_scope: { ...raw["data_scope"], dimensions: ["hospital"] },
+    });
+    expect(dimensionsOf([...contracts, sourceDecided])).toEqual(["customer_owner", "region"]);
   });
 });

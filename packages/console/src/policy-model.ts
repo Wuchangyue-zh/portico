@@ -223,8 +223,17 @@ export function permissionsOf(contracts: readonly CapabilityContract[]): string[
 }
 
 /** 契约声明的全部数据维度，排序去重。 */
+/**
+ * 组表单里要填的数据维度。只算 requires_data_scope=true 的契约：
+ * 范围由源系统决定的能力（例如 kf.hospital.search）声明的维度只是说明，Portico 不按它收紧，
+ * 放进表单会让管理员以为要在这里配。
+ */
 export function dimensionsOf(contracts: readonly CapabilityContract[]): string[] {
-  return [...new Set(contracts.flatMap((contract) => [...contract.scopeDimensions]))].sort();
+  return [
+    ...new Set(
+      contracts.filter((contract) => contract.requiresDataScope).flatMap((contract) => [...contract.scopeDimensions]),
+    ),
+  ].sort();
 }
 
 /** 每个 capability_id 只取最高版本。 */

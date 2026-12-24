@@ -91,8 +91,8 @@
 | 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 完成第 0–6 步：契约、身份/策略/注册中心/网关、mock 适配器与翻页游标、MCP 服务与 Obot 归属头；**97 项测试逐一移植并通过**，`pnpm smoke:mcp` 用真实 MCP 客户端走通完整链路，GitHub Actions 在 Node 24/26 上全绿；`poc/` 已删除，参考实现保留在附注 tag `poc-python-final` |
 | Console 管理界面 | ✅ C1–C3 已实施（审计查看、员工与权限入库、管理页面），C4 企业微信扫码登录待对外域名；见 [Console 设计](docs/Portico-Console设计-2026-12-02.md) |
 | 企业微信机器人（`@portico/im-bot`） | ✅ 代码完成，只在模拟平台上测过；真实回调待联调；见 [认证设计](docs/Portico-认证设计-2026-12-01.md) §10–§11 |
-| Connect / 身份透传接口 | ❌ 未开始 |
-| 自家系统验证 | ❌ 未开始（M0） |
+| Connect / 身份透传接口 | ⏳ 首个真实模块进行中：客服平台管理 API（Node/Koa/MongoDB）的 `kf.hospital.search`；Portico 侧适配器 `@portico/adapter-kf`（委托令牌 + 响应白名单）已完成并测过，旧系统侧薄接口待写；见 [首个真实模块设计](docs/Portico-首个真实模块-平台管理API-2026-12-24.md) |
+| 自家系统验证 | ⏳ 进行中（M0）：同上，尚未连真实数据 |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |
 | 生产代码 | ❌ 无 |
 
@@ -108,6 +108,7 @@
 | [`docs/Portico-持久化设计-2026-11-30.md`](docs/Portico-持久化设计-2026-11-30.md) | 审计与幂等写入数据库（PostgreSQL 18，包 `@portico/store-postgres`）：表结构、按调用人隔离的幂等流程、超时后结果不确定的处理、数据库角色、迁移与测试。**已实施**：`pnpm db:migrate` 执行迁移，未配置数据库时回落到内存实现；§13 为实施记录与后续事项 |
 | [`docs/Portico-认证设计-2026-12-01.md`](docs/Portico-认证设计-2026-12-01.md) | 员工身份怎么进入 Portico：三种认证模式（obot / dev-token / assertion）、企业微信与钉钉机器人、调用人断言、DeepSeek 工具调用；§11 是实施记录（`@portico/im-bot`） |
 | [`docs/Portico-Console设计-2026-12-02.md`](docs/Portico-Console设计-2026-12-02.md) | 管理界面设计（**C1–C3 已实施**：审计查看、员工与权限入库、员工 / 权限矩阵 / 能力停用 / 授权模拟 / 回滚页面，`pnpm console:serve`；C4 扫码登录仍为提议）：审计查看、员工与组、权限矩阵、授权模拟、能力紧急停用；数据库作为唯一来源，权限撤销的生效时间，企业微信扫码登录，安全要求与实施顺序 |
+| [`docs/Portico-首个真实模块-平台管理API-2026-12-24.md`](docs/Portico-首个真实模块-平台管理API-2026-12-24.md) | 首个真实模块：客服平台管理 API 的身份与数据范围现状、安全发现（给旧系统负责人）、第一个能力 `kf.hospital.search`、旧系统侧最小改动、委托令牌、测试与验收；§8 为实施记录 |
 | [`docs/Portico-验收清单-2026-12-24.md`](docs/Portico-验收清单-2026-12-24.md) | 终端对话（`pnpm chat`）验收：准备步骤、10 步检查表、2026-12-23 实测结果、审计核对、已知限制 |
 | [`docs/Portico-竞品分析-2026-11-26.xlsx`](docs/Portico-竞品分析-2026-11-26.xlsx) | 国内外 41 个产品的对比（含源码生成类工具）与差异化分析；其中的"建议调整"是当日快照，以 V1.2 为准 |
 | [`docs/Portico-工程文档合订本-V1.1.md`](docs/Portico-工程文档合订本-V1.1.md) | V1.1 基线主文档；定位、里程碑与 ADR-002 的底座结论已由 V1.2 取代 |
