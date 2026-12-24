@@ -36,7 +36,8 @@
     "console:capability": "node --env-file-if-exists=.env packages/console/src/cli.ts capability",
     "console:account": "node --env-file-if-exists=.env packages/console/src/cli.ts account",
     "chat": "node --env-file-if-exists=.env scripts/chat.ts",
-    "audit:tail": "node --env-file-if-exists=.env scripts/audit-tail.ts"
+    "audit:tail": "node --env-file-if-exists=.env scripts/audit-tail.ts",
+    "delegation:keygen": "node scripts/delegation-keygen.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -53,6 +54,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@portico/store-postgres": "workspace:*",
     "@portico/im-bot": "workspace:*",
-    "@portico/console": "workspace:*"
+    "@portico/console": "workspace:*",
+    "@portico/adapter-kf": "workspace:*"
   }
 }

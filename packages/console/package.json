@@ -19,7 +19,8 @@
     "@portico/runtime": "workspace:*",
     "@portico/store-postgres": "workspace:*",
     "@portico/contract": "workspace:*",
-    "@portico/mock-legacy": "workspace:*"
+    "@portico/mock-legacy": "workspace:*",
+    "@portico/adapter-kf": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "^8.15.6"

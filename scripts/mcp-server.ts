@@ -14,10 +14,15 @@
  *   - code（默认）：组策略来自代码，组成员关系来自调用方；
  *   - db：员工、组、停用名单都从库里读，每 10 秒检查一次是否有变更。
  *     需要数据库；**冷启动读不到策略就不启动**。
+ *
+ * 客服平台（首个真实模块，@portico/adapter-kf）：设置了 PORTICO_KF_BASE_URL 就接入 kf.hospital.search，
+ * 同时必须有 PORTICO_DELEGATION_SIGNING_KEY；配置不全以退出码 1 结束。没设置就只有两个示例能力。
  */
 import { PorticoError, RefreshingPolicySource, main, policySourceModeFromEnv, readConfigFromEnv } from "@portico/runtime";
 import type { PolicySourceMode } from "@portico/runtime";
 import { createDemoApp } from "@portico/mock-legacy";
+import { kfExtraFromEnv } from "@portico/adapter-kf";
+import type { KfExtra } from "@portico/adapter-kf";
 import { hostname } from "node:os";
 
 import { PostgresPolicyLoader, consumerInstanceId, openStoresFromEnv, redactConnectionError } from "@portico/store-postgres";
@@ -31,12 +36,14 @@ const log = (message: string): void => {
 // 先卡在建连超时上，把真正的原因（比如缺密钥）藏到 5 秒之后。
 let configOk = true;
 let policyMode: PolicySourceMode = "code";
+let kfExtra: KfExtra | null = null;
 try {
   readConfigFromEnv(process.env);
   policyMode = policySourceModeFromEnv(process.env);
   if (policyMode === "db" && (process.env["PORTICO_DATABASE_URL"] ?? "") === "") {
     throw new Error("PORTICO_POLICY_SOURCE=db 需要数据库：请设置 PORTICO_DATABASE_URL");
   }
+  kfExtra = await kfExtraFromEnv(process.env);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
@@ -88,11 +95,18 @@ if (stores !== undefined) {
   // 闭包里 let 的收窄会失效，先固定成 const
   const opened = stores;
   const loaded = policy;
+  const extra = kfExtra;
   log(`[配置] 审计与幂等落点：${opened.mode === "postgres" ? "PostgreSQL" : "内存（不持久化）"}`);
+  log(extra === null ? "[配置] 客服平台：未接入（没有设置 PORTICO_KF_BASE_URL）" : `[配置] 客服平台：已接入 ${extra.endpoint}`);
   log(`[配置] 策略来源：${loaded === undefined ? "代码（code）" : `数据库（db，版本 ${String(loaded.current().revision)}）`}`);
   const exitCode = await main({
     buildApp: (config) =>
-      createDemoApp({ ...config, stores: opened, ...(loaded === undefined ? {} : { policy: loaded }) }),
+      createDemoApp({
+        ...config,
+        stores: opened,
+        ...(loaded === undefined ? {} : { policy: loaded }),
+        ...(extra === null ? {} : { extra }),
+      }),
     closeExtra: async () => {
       loaded?.close();
       await opened.close();

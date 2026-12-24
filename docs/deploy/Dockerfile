@@ -35,6 +35,7 @@ COPY packages/store-postgres/package.json packages/store-postgres/
 COPY examples/mock-legacy/package.json examples/mock-legacy/
 COPY packages/im-bot/package.json packages/im-bot/
 COPY packages/console/package.json packages/console/
+COPY packages/adapter-kf/package.json packages/adapter-kf/
 
 RUN pnpm install --frozen-lockfile --prod=false
 

@@ -91,7 +91,7 @@
 | 实现语言 | TypeScript（Node.js，源码由 Node 直接运行）。按 [迁移计划](docs/Portico-TypeScript迁移计划-2026-11-26.md) 完成第 0–6 步：契约、身份/策略/注册中心/网关、mock 适配器与翻页游标、MCP 服务与 Obot 归属头；**97 项测试逐一移植并通过**，`pnpm smoke:mcp` 用真实 MCP 客户端走通完整链路，GitHub Actions 在 Node 24/26 上全绿；`poc/` 已删除，参考实现保留在附注 tag `poc-python-final` |
 | Console 管理界面 | ✅ C1–C3 已实施（审计查看、员工与权限入库、管理页面），C4 企业微信扫码登录待对外域名；见 [Console 设计](docs/Portico-Console设计-2026-12-02.md) |
 | 企业微信机器人（`@portico/im-bot`） | ✅ 代码完成，只在模拟平台上测过；真实回调待联调；见 [认证设计](docs/Portico-认证设计-2026-12-01.md) §10–§11 |
-| Connect / 身份透传接口 | ⏳ 首个真实模块进行中：客服平台管理 API（Node/Koa/MongoDB）的 `kf.hospital.search`；Portico 侧适配器 `@portico/adapter-kf`（委托令牌 + 响应白名单）已完成并测过，旧系统侧薄接口待写；见 [首个真实模块设计](docs/Portico-首个真实模块-平台管理API-2026-12-24.md) |
+| Connect / 身份透传接口 | ⏳ 首个真实模块进行中：客服平台管理 API（Node/Koa/MongoDB）的 `kf.hospital.search`；Portico 侧适配器 `@portico/adapter-kf`（委托令牌 + 响应白名单）已接进 `pnpm mcp:serve`（设置 `PORTICO_KF_BASE_URL` 才启用，`pnpm delegation:keygen` 生成密钥，见[部署手册](docs/deploy/README.md) §4.7）；旧系统侧薄接口已写在其仓库 `feature/portico-adapter` 分支（本地，52 项 node:test 通过），待真实数据对照；见 [首个真实模块设计](docs/Portico-首个真实模块-平台管理API-2026-12-24.md) |
 | 自家系统验证 | ⏳ 进行中（M0）：同上，尚未连真实数据 |
 | 许可证 | ✅ Apache-2.0（见 [LICENSE](LICENSE)、[NOTICE](NOTICE)） |
 | 生产代码 | ❌ 无 |

@@ -153,6 +153,11 @@ export class KfHospitalSearchAdapter implements Adapter {
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
   }
 
+  /** 实际调用的地址（启动日志用；不含任何凭据）。 */
+  get endpoint(): string {
+    return this.#endpoint;
+  }
+
   async execute(ctx: ExecutionContext): Promise<Record<string, unknown>> {
     if (ctx.contract !== null && ctx.contract.capabilityId !== HOSPITAL_SEARCH) {
       throw new PorticoError(`适配器 ${KF_ADAPTER_REF} 不处理 ${ctx.contract.capabilityId}`);

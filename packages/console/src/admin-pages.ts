@@ -272,7 +272,7 @@ ${contracts.map((contract) => {
   <td>${contract.sideEffect}</td>
   <td>${contract.dataClassification}</td>
   <td>${[contract.platformPermission, ...contract.additionalGrants].join("、")}</td>
-  <td>${contract.requiresDataScope ? contract.scopeDimensions.join("、") : "（不要求）"}</td>
+  <td>${contract.requiresDataScope ? contract.scopeDimensions.join("、") : contract.scopeEnforcedBy === "source_system" ? "由源系统决定" : "（不要求）"}</td>
   <td>${typeof team === "string" ? team : ""}</td>
   <td>${contract.status}</td>
   <td>${reason === undefined ? html`<span class="ok">启用</span>` : html`<span class="error">已停用：${reason}</span>`}</td>

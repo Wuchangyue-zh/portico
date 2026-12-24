@@ -12,6 +12,7 @@ import {
   Auditor,
   MemoryIdempotencyStore,
   CapabilityRegistry,
+  DEFAULT_TOOLS,
   GroupPolicy,
   IdentityBridge,
   LocalGateway,
@@ -19,8 +20,9 @@ import {
   PorticoMcpApp,
   createAuthenticator,
 } from "@portico/runtime";
-import type { AuditSink, AuthConfig, IdempotencyStore, PolicySource } from "@portico/runtime";
+import type { Adapter, AuditSink, AuthConfig, IdempotencyStore, PolicySource, ToolBinding } from "@portico/runtime";
 import { loadContracts } from "@portico/contract";
+import type { CapabilityContract } from "@portico/contract";
 
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,6 +78,34 @@ export interface DemoAppOptions {
    * 组成员关系由调用方带来；给了 db 来源时，员工、组、停用名单都以库为准。
    */
   readonly policy?: PolicySource;
+  /**
+   * 示例之外再接的真实系统（例如 @portico/adapter-kf）。mock-legacy 不依赖那些包，
+   * 由调用方（scripts/mcp-server.ts）组装后传进来。
+   */
+  readonly extra?: ExtraCapabilities;
+}
+
+/** 额外接入的能力：契约、适配器、MCP 工具名，以及 code 模式下用的组。 */
+export interface ExtraCapabilities {
+  readonly contracts: readonly CapabilityContract[];
+  readonly adapters: readonly Adapter[];
+  readonly tools: readonly ToolBinding[];
+  /** 只在 code 模式（没有 policy）下合并进示例组；db 模式的组以库为准。组名不能与示例组重复。 */
+  readonly groups?: Readonly<Record<string, GroupPolicy>>;
+}
+
+function mergeGroups(
+  base: Record<string, GroupPolicy>,
+  extra: Readonly<Record<string, GroupPolicy>>,
+): Record<string, GroupPolicy> {
+  const merged: Record<string, GroupPolicy> = { ...base };
+  for (const [name, group] of Object.entries(extra)) {
+    if (Object.hasOwn(merged, name)) {
+      throw new Error(`额外接入的组 ${name} 与示例组重名`);
+    }
+    merged[name] = group;
+  }
+  return merged;
 }
 
 /**
@@ -84,25 +114,35 @@ export interface DemoAppOptions {
  * 与 Python 的 PorticoMcpApp(gateway_secret=..., org_id=...) 等价，
  * 但所有调用都经 GatewayPort（D-17），因此有超时、有审计。
  */
-/** 示例的能力目录：两个示例契约，全部按已发布注册。Console 的能力页也用它。 */
-export function buildDemoRegistry(): CapabilityRegistry {
+/**
+ * 示例的能力目录：两个示例契约，加上调用方额外接入的契约，全部按已发布注册。
+ * Console 的能力页也用它（两边必须传同一批额外契约，否则 Console 看到的能力和 Runtime 不一致）。
+ */
+export function buildDemoRegistry(extraContracts: readonly CapabilityContract[] = []): CapabilityRegistry {
   const registry = new CapabilityRegistry();
   registry.registerAll(
-    loadContracts([
-      join(EXAMPLES, "erp.order.search.json"),
-      join(EXAMPLES, "crm.customer.update_note.json"),
-    ]),
+    [
+      ...loadContracts([
+        join(EXAMPLES, "erp.order.search.json"),
+        join(EXAMPLES, "crm.customer.update_note.json"),
+      ]),
+      ...extraContracts,
+    ],
     { publish: true },
   );
   return registry;
 }
 
 export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
-  const registry = buildDemoRegistry();
+  const extra = options.extra;
+  const registry = buildDemoRegistry(extra?.contracts ?? []);
 
   const adapters = new AdapterRegistry();
   adapters.register(new MockErpAdapter());
   adapters.register(new MockCrmAdapter());
+  for (const adapter of extra?.adapters ?? []) {
+    adapters.register(adapter);
+  }
 
   const policy = options.policy;
   const gateway = new LocalGateway(
@@ -115,7 +155,7 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
   const orgId = options.orgId ?? "org-demo";
   const bridge =
     policy === undefined
-      ? new IdentityBridge(buildGroupPolicies(), { orgId })
+      ? new IdentityBridge(mergeGroups(buildGroupPolicies(), extra?.groups ?? {}), { orgId })
       : IdentityBridge.fromSource(policy, { orgId });
 
   const credentials =
@@ -129,5 +169,6 @@ export function createDemoApp(options: DemoAppOptions): PorticoMcpApp {
     bridge,
     ...credentials,
     orgId: options.orgId ?? "org-demo",
+    ...(extra === undefined ? {} : { tools: [...DEFAULT_TOOLS, ...extra.tools] }),
   });
 }

@@ -11,7 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 
-import { SignJWT, importJWK } from "jose";
+import { SignJWT, exportJWK, generateKeyPair, importJWK } from "jose";
 
 import { DELEGATION_TYP, MAX_DELEGATION_LIFETIME_SECONDS } from "./protocol.ts";
 
@@ -120,4 +120,50 @@ export class DelegationSigner {
       .setJti(randomUUID())
       .sign(this.#key);
   }
+}
+
+export interface DelegationKeyPair {
+  /** 私钥 JWK（带 kid、alg），只给 Portico：`PORTICO_DELEGATION_SIGNING_KEY`。 */
+  readonly privateJwk: Readonly<Record<string, unknown>>;
+  /** 公钥 JWKS，给旧系统：`PORTICO_PUBLIC_KEYS`。 */
+  readonly publicJwks: { readonly keys: readonly Readonly<Record<string, unknown>>[] };
+}
+
+function publicEntry(x: string, y: string, kid: string): Record<string, unknown> {
+  return { kty: "EC", crv: "P-256", x, y, kid, alg: "ES256", use: "sig" };
+}
+
+/** 生成一对委托令牌密钥（P-256）。 */
+export async function generateDelegationKeyPair(kid: string): Promise<DelegationKeyPair> {
+  if (!KID.test(kid)) {
+    throw new DelegationSignerError("kid 只能是 1–64 位字母、数字与 . _ : -");
+  }
+  const { privateKey } = await generateKeyPair("ES256", { extractable: true });
+  const jwk = await exportJWK(privateKey);
+  if (typeof jwk.x !== "string" || typeof jwk.y !== "string") {
+    throw new DelegationSignerError("生成的私钥缺少公钥坐标");
+  }
+  return {
+    privateJwk: { ...jwk, kid, alg: "ES256" },
+    publicJwks: { keys: [publicEntry(jwk.x, jwk.y, kid)] },
+  };
+}
+
+/**
+ * 从私钥 JWK 算出给旧系统的公钥 JWKS（只取 x、y、kid，丢掉 d）。
+ * 不验证 d 与 x/y 是否配对：配错了，旧系统验签会失败（TOKEN_INVALID），不会放行。
+ */
+export function publicJwksFromPrivate(jwk: unknown): DelegationKeyPair["publicJwks"] {
+  if (typeof jwk !== "object" || jwk === null || Array.isArray(jwk)) {
+    throw new DelegationSignerError("委托令牌私钥必须是 JWK 对象");
+  }
+  const fields = jwk as Record<string, unknown>;
+  const { x, y, kid } = fields;
+  if (fields["kty"] !== "EC" || fields["crv"] !== "P-256" || typeof x !== "string" || typeof y !== "string") {
+    throw new DelegationSignerError("委托令牌私钥只支持 P-256（ES256）");
+  }
+  if (typeof kid !== "string" || !KID.test(kid)) {
+    throw new DelegationSignerError("委托令牌私钥必须带 kid（1–64 位，字母、数字与 . _ : -）");
+  }
+  return { keys: [publicEntry(x, y, kid)] };
 }

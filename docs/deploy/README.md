@@ -383,3 +383,19 @@ node --env-file-if-exists=.env scripts/mcp-server.ts
 - "连不上 Portico"：终端一的 `pnpm mcp:serve` 没在运行。
 - 401：`PORTICO_AUTH_MODE` 不是 `assertion`，或者 ISSUER / AUDIENCE 两边不一致。两边读的是同一个 `.env`，改完要重启 `mcp:serve`。
 - 模型没调用工具、直接回答：多半是问题没说清日期范围或区域，换个说法；`/verbose` 能看到模型实际选了什么工具、传了什么参数。
+
+## 4.7 接入客服平台（首个真实模块，`kf.hospital.search`）
+
+设计见 [首个真实模块](../Portico-首个真实模块-平台管理API-2026-12-24.md)。两边各有一份代码：Portico 这边是 `packages/adapter-kf`，客服平台那边是 `platform_management_api` 仓库 `feature/portico-adapter` 分支上的 `portico/` 目录（README 在 `portico/README.md`）。
+
+1. **生成密钥**（Portico 这台）：`pnpm delegation:keygen`。私钥直接写进 `.env` 的 `PORTICO_DELEGATION_SIGNING_KEY`，不打印；终端会打印一行 `PORTICO_PUBLIC_KEYS=...`，这是公钥。
+2. **配置客服平台**：把上一步那一行原样加到客服平台进程的环境变量里，重启。启动日志里应当有 `[portico] Portico 接口已启用，公钥 <kid>`。**不要**写进它的配置文件，统一走环境变量。
+3. **配置 Portico**：`.env` 里设 `PORTICO_KF_BASE_URL`（客服平台地址）。不是本机地址时必须是 https。重启 `pnpm mcp:serve`，启动日志应当有 `[配置] 客服平台：已接入 <地址>/portico/v1/kf.hospital.search`。配了地址没配私钥会直接退出。
+4. **授权**：
+   - code 模式：示例组 `portico-kf-hospital` 只有 `kf.hospital.read`。终端测试：`pnpm chat <10 位工号> portico-kf-hospital`，问"我负责哪些医院"。
+   - db 模式：在 Console 新建一个组，勾 `kf.hospital.read`，**不用填数据维度**（能力页上这个能力的数据范围是"由源系统决定"）。员工的工号必须是客服平台的 10 位 `JobNumber`，不补零。Console 进程也要设 `PORTICO_KF_BASE_URL`，否则 Console 里看不到这个能力。
+5. **看哪些医院**完全由客服平台按工号决定：业务员看自己负责的、客服看本省、管理员看全部。客服平台里没有这个工号、账号停用、或者既不是业务员也不是客服的员工，会收到明确的拒绝（`FORBIDDEN`），不会看到全部医院。
+
+轮换密钥：先把新公钥**加进**客服平台的 `PORTICO_PUBLIC_KEYS`（`keys` 数组里两把并存）并重启，再 `pnpm delegation:keygen <新 kid> --force` 换 Portico 的私钥、重启 Portico，确认正常后从客服平台删掉旧公钥。
+
+排查：员工看到"客服平台拒绝了 Portico 的委托令牌"（`TOKEN_INVALID`）是对接配置问题，不是员工权限问题——对一下两边的公钥 kid、`PORTICO_KF_AUDIENCE` 与客服平台的 `PORTICO_AUDIENCE`、两台机器的时钟（允许 5 秒偏差）。客服平台日志里每个请求一行 `[portico] ... trace=<trace_id> sub=<工号> outcome=<结果>`，trace_id 与 Portico 审计里的一致。

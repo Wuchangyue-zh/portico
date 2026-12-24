@@ -6,6 +6,7 @@
  */
 import { once } from "node:events";
 
+import { kfEnabled, loadKfContracts } from "@portico/adapter-kf";
 import { buildDemoRegistry } from "@portico/mock-legacy";
 import { StorePool, preflight, redactConnectionError } from "@portico/store-postgres";
 
@@ -45,12 +46,13 @@ async function run(): Promise<number> {
     return 1;
   }
 
-  // 能力目录与 Runtime 用同一份（示例部署里是 mock-legacy 的两个示例契约）。
+  // 能力目录与 Runtime 用同一份：mock-legacy 的两个示例契约，加上 Runtime 同样按
+  // PORTICO_KF_BASE_URL 决定是否接入的客服平台契约（Console 只要契约，不需要委托私钥）。
   // 真实部署把这里换成加载自己契约目录的函数。
   const server = createConsoleServer({
     store: new ConsoleStore(pool),
     publicUrl: config.publicUrl,
-    registry: buildDemoRegistry(),
+    registry: buildDemoRegistry(kfEnabled(process.env) ? loadKfContracts() : []),
     log,
   });
   server.listen(config.port, config.host);

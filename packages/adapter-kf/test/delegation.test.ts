@@ -1,7 +1,14 @@
-import { decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify } from "jose";
+import { createLocalJWKSet, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify } from "jose";
+import type { JWK } from "jose";
 import { describe, expect, it } from "vitest";
 
-import { DELEGATION_TYP, DelegationSigner, DelegationSignerError } from "../src/index.ts";
+import {
+  DELEGATION_TYP,
+  DelegationSigner,
+  DelegationSignerError,
+  generateDelegationKeyPair,
+  publicJwksFromPrivate,
+} from "../src/index.ts";
 import { es256Pair } from "./keys.ts";
 
 const claims = { subjectId: "0020500001", capabilityId: "kf.hospital.search", traceId: "trc_0123abcd" };
@@ -70,6 +77,34 @@ describe("DelegationSigner", () => {
     await expect(signer.sign({ ...claims, subjectId: "a b" })).rejects.toThrow(/员工标识/);
     await expect(signer.sign({ ...claims, capabilityId: "Kf.Hospital" })).rejects.toThrow(/能力/);
     await expect(signer.sign({ ...claims, traceId: "trc/../x" })).rejects.toThrow(/trace_id/);
+  });
+});
+
+describe("委托令牌密钥生成（pnpm delegation:keygen）", () => {
+  it("生成的私钥能签，公钥 JWKS 能验；公钥里没有 d", async () => {
+    const pair = await generateDelegationKeyPair("portico-2026-12-24");
+    expect(pair.privateJwk["kid"]).toBe("portico-2026-12-24");
+    expect(typeof pair.privateJwk["d"]).toBe("string");
+    const publicKey = pair.publicJwks.keys[0] ?? {};
+    expect(Object.keys(publicKey).sort()).toEqual(["alg", "crv", "kid", "kty", "use", "x", "y"]);
+    const signer = await DelegationSigner.fromPrivateJwk(pair.privateJwk, { audience: "platform_management_api" });
+    const token = await signer.sign(claims);
+    const jwks = createLocalJWKSet({ keys: pair.publicJwks.keys as JWK[] });
+    const { payload } = await jwtVerify(token, jwks, { audience: "platform_management_api", typ: DELEGATION_TYP });
+    expect(payload.sub).toBe("0020500001");
+  });
+
+  it("--show-public：从私钥算出的公钥与生成时给的一样", async () => {
+    const pair = await generateDelegationKeyPair("k1");
+    expect(publicJwksFromPrivate(pair.privateJwk)).toEqual(pair.publicJwks);
+  });
+
+  it("kid 不合规、私钥不是 P-256 / 没有 kid 时报错", async () => {
+    await expect(generateDelegationKeyPair("bad kid")).rejects.toThrow(DelegationSignerError);
+    expect(() => publicJwksFromPrivate("x")).toThrow(DelegationSignerError);
+    const { privateJwk } = await es256Pair();
+    expect(() => publicJwksFromPrivate({ ...privateJwk, crv: "P-384" })).toThrow(/P-256/);
+    expect(() => publicJwksFromPrivate({ ...privateJwk, kid: undefined })).toThrow(/kid/);
   });
 });
 

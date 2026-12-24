@@ -170,4 +170,14 @@ Portico 验完员工身份、过完 Console 策略之后，**用自己的私钥*
 - 管理员角色不要求 `Type`（与旧系统一致）。
 - 用户没有角色：这里 `NO_DATA_SCOPE`。
 
-还没做：真实数据上的对照（等测试库）；Portico 侧把适配器接进 `scripts/mcp-server.ts`、委托密钥生成命令、`.env.example` 与部署手册。
+还没做：真实数据上的对照（等测试库）。
+
+### 8.4 2026-12-24 Portico 侧收尾
+
+- **接进 `pnpm mcp:serve`**：`createDemoApp` 新增 `extra`（契约、适配器、MCP 工具绑定、code 模式的额外组），`buildDemoRegistry(extraContracts)`；mock-legacy 仍不依赖 adapter-kf，由 `scripts/mcp-server.ts` 调 `kfExtraFromEnv` 组装后传入。设置了 `PORTICO_KF_BASE_URL` 才接；配置不全退出码 1；启动日志打印接入地址。额外组与示例组重名时启动报错。
+- MCP 工具名 `kf_hospital_search`（`KF_TOOLS`）。code 模式示例组 `portico-kf-hospital`：只有 `kf.hospital.read`，不配数据维度。
+- **Console** 按同一个 `PORTICO_KF_BASE_URL` 决定能力目录里是否有 `kf.hospital.search`（只要契约，不要私钥）。
+- **`pnpm delegation:keygen [kid] [--force]`**：私钥写进 `.env`（不打印），公钥按客服平台要的格式打印一行 `PORTICO_PUBLIC_KEYS=...`；`--show-public` 从已有私钥重新算公钥。轮换顺序写在部署手册 §4.7。
+- 镜像：Dockerfile 补 `packages/adapter-kf/package.json`；CI 镜像加载检查加上 adapter-kf（含读契约文件）。
+- `.env.example` 第 6 组、部署手册 §4.7。
+- 测试：`wiring.test.ts` 经真实 MCP 客户端验证——kf 组看得到工具、销售组看不到；调用到适配器时令牌 sub 是调用人；无权限直接调用 `FORBIDDEN` 且请求不发出；多塞参数 `VALIDATION_ERROR` 且请求不发出；不传 `extra` 时行为不变。密钥生成 3 项。
