@@ -78,10 +78,10 @@ platform_management_api/
 └── tests/portico/      上面几个文件的测试
 ```
 
-- **`app.js` 只改一行**：挂载 Portico 薄接口的中间件（自己验委托令牌，不经过旧系统原有的鉴权）。
+- **`app.js` 只改一行**：在旧系统鉴权中间件之前挂 `require('./portico').middleware()`。（挂在旧系统鉴权中间件前面，自己验令牌，不依赖、也不经过旧系统原有的鉴权和请求日志。）
 - `scope.js` 是从旧系统鉴权中间件原样抽出的函数。**第一步只给 Portico 用，原中间件不改**；等旧系统负责人同意后，再让原中间件也调它，那时两边才真正"同一个来源"。在那之前，用一个对照测试保证两份逻辑对同样的用户算出同样的范围。
 - 不用 `jose`（6.x 只有 ESM，旧系统跑 Node 16）；用 `crypto.verify('sha256', data, {key, dsaEncoding: 'ieee-p1363'}, sig)`，约 60 行。
-- 新增配置：`portico.publicKeys`（Portico 委托令牌公钥，可多把轮换）、`portico.audience`、`portico.fullScopeRoleIds`。
+- 新增配置走**环境变量**，不改旧系统的配置文件：`PORTICO_PUBLIC_KEYS`（Portico 委托令牌公钥，可多把轮换）、`PORTICO_ISSUER`、`PORTICO_AUDIENCE`。管理员角色沿用旧系统中间件里的定义，由守卫测试保证两边一致。
 
 ### 4.1 委托令牌（Portico → 旧系统）
 
@@ -150,3 +150,24 @@ Portico 验完员工身份、过完 Console 策略之后，**用自己的私钥*
 5. 请求：只转发 `name/province_name/hospital_level/limit`，身份只取 `ctx.actor.subjectId`；`redirect: "error"`；中止信号 = 网关的 `ctx.signal` ∪ 适配器自己的 5 秒；非回环地址必须 https。
 
 还没做：接进 `scripts/mcp-server.ts`（等旧系统薄接口能跑再接）；`pnpm bot:keygen` 之类的委托密钥生成命令；`.env.example` 与部署手册。
+
+### 8.3 2026-12-24 旧系统侧（worktree `platform_management_api-portico`，分支 `feature/portico-adapter`）
+
+| 文件 | 内容 |
+|---|---|
+| `portico/protocol.js` | 与 `packages/adapter-kf/src/protocol.ts` 对应的常量 |
+| `portico/verify.js` | `DelegationVerifier`：Node 内置 `crypto.verify`（ieee-p1363），头部只许 alg/typ/kid，规范 base64url，iss/aud/cap/sub/trc/jti/iat/exp 全校验，±5 秒偏差，jti 进程内防重放（签名通过之后才记，缓存上限 1 万、满了拒绝） |
+| `portico/scope.js` | `legacyRegion`（旧系统范围规则原样照抄）+ `resolveHospitalScope`（失败即拒绝） |
+| `portico/hospital.js` | 参数白名单、查询条件、字段映射（截断到 200 字）、`searchHospitals`（数据访问注入） |
+| `portico/router.js` | Koa 中间件，固定错误文案，一请求一行日志（不含令牌、请求体、用户对象） |
+| `portico/mongo.js` | 生产数据访问：现有 mongoose 模型，只读，`maxTimeMS` 4 秒，工号取 2 条以发现重复 |
+| `portico/index.js` | 读环境变量，`PORTICO_PUBLIC_KEYS` 不设 = 不启用（/portico/ 一律 500），设错 = 起不来 |
+| `tests/portico/*.test.js` | `node:test`：验签、范围规则、查询、中间件、**与旧接口的对照**（照抄其过滤逻辑，在内存数据上比：结果是子集，旧接口有限制时相等）、**跨实现**（用 Portico 的 jose 签发方签、这里验） |
+
+与 §3.2 的差异：
+- 工号**精确**匹配，不像登录那样补零：Portico 里员工标识必须就是 10 位 `JobNumber`。
+- 客服只配了省份编码、没配省份名称时，这里仍按省份编码过滤。
+- 管理员角色不要求 `Type`（与旧系统一致）。
+- 用户没有角色：这里 `NO_DATA_SCOPE`。
+
+还没做：真实数据上的对照（等测试库）；Portico 侧把适配器接进 `scripts/mcp-server.ts`、委托密钥生成命令、`.env.example` 与部署手册。
