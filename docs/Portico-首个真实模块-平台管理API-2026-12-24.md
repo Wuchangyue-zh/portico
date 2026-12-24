@@ -42,7 +42,7 @@
 - 入参：
   - `name`：可选，医院名称包含，1～50 字，**按字面匹配**（转义正则元字符）；
   - `province_name`：可选，精确匹配；
-  - `hospital_level`：可选，精确匹配；
+  - `hospital_level`：可选，按开头匹配（“二级”匹配二级甲等、二级乙等；不按包含匹配）；
   - `limit`：1～50，默认 20。**第一版不做翻页**：返回 `total` 和 `truncated`，超过 50 家时让员工缩小条件（见 §8.2）。
 - 出参：`rows[]`（`code, name, province_name, city, county, type, hospital_level, sk_level, gk_level, address`）、`total`、`truncated`。
 - 排除：名称含"作废"的医院（与旧接口一致）。
@@ -181,3 +181,7 @@ Portico 验完员工身份、过完 Console 策略之后，**用自己的私钥*
 - 镜像：Dockerfile 补 `packages/adapter-kf/package.json`；CI 镜像加载检查加上 adapter-kf（含读契约文件）。
 - `.env.example` 第 6 组、部署手册 §4.7。
 - 测试：`wiring.test.ts` 经真实 MCP 客户端验证——kf 组看得到工具、销售组看不到；调用到适配器时令牌 sub 是调用人；无权限直接调用 `FORBIDDEN` 且请求不发出；多塞参数 `VALIDATION_ERROR` 且请求不发出；不传 `extra` 时行为不变。密钥生成 3 项。
+
+### 8.5 2026-12-24 等级改为按开头匹配
+
+本机完整链路验收发现：员工问"二级医院"时，模型按"二级"精确查到 0 家，只好再取全部自己筛选，多一次调用。客服平台侧把等级条件改成按开头匹配（转义后加 `^`），不按包含匹配，元字符按字面；契约与工具说明同步写明。等级条件仍叠加在范围条件之后，不能扩大范围（有测试）。
