@@ -18,6 +18,8 @@ export default tseslint.config(
       "specs/**",
       "tools/**",
       "dist/**",
+      // 本地临时脚本目录（.gitignore 里的 .tmp-*，不进仓库）
+      ".tmp-*/**",
     ],
   },
   {
