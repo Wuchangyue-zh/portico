@@ -1,5 +1,7 @@
 # 把 Portico 挂到 Obot 上（TypeScript 版）
 
+> 正式环境（单机、企业微信入口、db 模式、受限数据库账号）的完整步骤见 [production.md](production.md)。本文是各组件的配置说明与原理。
+
 本文是操作手册。它由 `poc/DEPLOY-OBOT.md` 迁移而来（PoC 已在迁移第 6 步删除，
 参考实现保留在附注 tag `poc-python-final` 上），**启动方式改为 TypeScript 版**。
 

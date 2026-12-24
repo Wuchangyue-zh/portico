@@ -117,7 +117,7 @@
 | [`docs/Portico-Code-Mode迁移评估-2026-11-26.md`](docs/Portico-Code-Mode迁移评估-2026-11-26.md) | MCP Code Mode 对 Portico 的影响：不迁出 MCP，采用客户端侧 Code Mode，作为可选对照实验 |
 | [`specs/capability.schema.json`](specs/capability.schema.json) | 能力契约 JSON Schema，所有自研资产的根 |
 | [`specs/examples/`](specs/examples/) | 两个示例能力：只读查数（含签名翻页）、低风险写入 |
-| [`docs/deploy/`](docs/deploy/README.md) | 把 Portico 挂到 Obot 上的操作手册（TypeScript 版启动方式）、容器镜像与归属头取证方法 |
+| [`docs/deploy/`](docs/deploy/README.md) | 部署手册：各组件配置（认证模式、数据库与升级顺序、企业微信机器人、Console、db 模式、接入旧系统）、容器镜像、Obot 接入与归属头取证；**正式环境单机部署步骤**见 [`production.md`](docs/deploy/production.md)（未实测） |
 | [`tools/golden/`](tools/golden/README.md) | 跨语言黄金向量的生成脚本与期望值：从附注 tag `poc-python-final` 重算翻页游标，证明 TS 与 Python 逐字节一致 |
 
 > 文档内部沿用的产品代号 **ECAOS** 与本项目的 **Portico** 指的是同一个项目。
